@@ -128,13 +128,18 @@ pub(crate) struct Entry {
     /// Exports number these. A line with nothing but positioning tags was once shown, so it still counts.
     pub counted: bool,
     pub shown: bool,
-    /// Android up to 1.2.6 also counted a line of invisible characters.
-    pub counted_once: bool,
+    /// Holds at least an invisible character. Android up to 1.2.6 took that for text.
+    pub marked: bool,
 }
 
 impl Entry {
     pub fn timing(&self) -> String {
         timing(self.start_ms, self.end_ms)
+    }
+
+    /// Android up to 1.2.6 also counted a line of invisible characters.
+    pub fn counted_once(&self) -> bool {
+        self.marked && self.end_ms > self.start_ms
     }
 }
 
@@ -603,7 +608,7 @@ fn entry(start: Time, end: Time, number: Option<i64>, ordinal: usize, body: &[&s
     Entry {
         counted,
         shown: counted && !tags_only,
-        counted_once: timed && marked,
+        marked,
         start_ms: start.ms,
         end_ms: end.ms,
         start: start.seconds,
@@ -655,9 +660,10 @@ fn ass(source: &str) -> Result<Vec<Entry>, &'static str> {
             .map(str::len)
     };
     for raw in lines(source) {
-        let line = trim(raw);
+        // An invisible character at the end of the line is its text, if there is no other.
+        let line = raw.trim_start_matches(is_space);
         if line.starts_with('[') {
-            events = line.eq_ignore_ascii_case("[events]");
+            events = trim(line).eq_ignore_ascii_case("[events]");
         }
         if !events {
             continue;
@@ -701,7 +707,7 @@ fn ass(source: &str) -> Result<Vec<Entry>, &'static str> {
             end: end.seconds,
             counted: shown,
             shown,
-            counted_once: timed && !text.split('\n').all(is_blank),
+            marked: !text.split('\n').all(is_blank),
             text: trim(&text).to_owned(),
             readings: Vec::new(),
             identity: None,

@@ -927,5 +927,124 @@
         "number": 2
       }
     ]
+  },
+  {
+    "name": "ASS, saved while a zero-width space still counted",
+    "file": "ass",
+    "text": "[Script Info]\nTitle: 例\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,一\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,​\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,三\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "ASS, saved while one after a tag still counted",
+    "file": "ass",
+    "text": "[Script Info]\nTitle: 例\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,一\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\an8}​\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,三\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "ASS, saved while one before a tag still counted",
+    "file": "ass",
+    "text": "[Script Info]\nTitle: 例\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,一\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,​{\\an8}\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,三\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "the same with the numbers of a file out of order",
+    "file": "ass",
+    "text": "[Script Info]\nTitle: 例\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,三\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,​\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,一\n",
+    "translation": "1\n00:00:05,000 --> 00:00:06,000\nThree\n\n3\n00:00:01,000 --> 00:00:02,000\nOne\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "saved for a line without length or anything to see",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:03,000\n​\n",
+    "translation": "2\n00:00:03,000 --> 00:00:03,000\nNothing\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      }
+    ]
   }
 ]

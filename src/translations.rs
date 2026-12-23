@@ -118,10 +118,15 @@ pub(crate) fn matched(
     if !imported
         && entries
             .iter()
-            .any(|entry| entry.counted != entry.counted_once)
+            .any(|entry| entry.counted != entry.counted_once())
     {
-        let once = playback_order(entries, |entry| entry.counted_once);
-        attempt(&|number| place(&once, number));
+        let playback = playback_order(entries, |entry| entry.counted_once());
+        attempt(&|number| place(&playback, number));
+        // A file the person chose was saved with the numbers it came with.
+        let in_file: Vec<usize> = (0..entries.len())
+            .filter(|index| entries[*index].counted_once())
+            .collect();
+        attempt(&|number| place(&in_file, number));
     }
     let Some(lines) = fits.first() else {
         return Err(refusal.map_or(("empty", None), |(_, reason)| reason));
@@ -168,7 +173,7 @@ fn fit(
         if if block.body.is_empty() {
             entry.shown
         } else {
-            entry.text.is_empty() && !entry.counted_once
+            entry.text.is_empty() && !entry.marked
         } {
             return refused("text");
         }
