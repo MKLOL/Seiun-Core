@@ -388,18 +388,33 @@ impl Name {
 
     /// Numbers with nothing but a gap in front, and whether they are padded: "Show 07", "Show 7".
     fn numbers(&self) -> Vec<(Episode, bool)> {
-        (1..self.folded.len())
-            .filter(|start| is_gap(self.folded[start - 1]))
-            .filter_map(|start| {
-                let (number, end) = self.number(start, 1..=3)?;
-                if PICTURE_OR_CODEC.contains(&number) || !self.ends(end) {
-                    return None;
-                }
-                let padded = self.folded[start] == '0' && end > start + 1;
-                Some((self.episode(start, is_gap, None, number)?, padded))
-            })
-            .take(8)
-            .collect()
+        let mut found: Vec<(Episode, bool)> = Vec::new();
+        let mut last = 0;
+        for start in (1..self.folded.len()).filter(|start| is_gap(self.folded[start - 1])) {
+            let Some((number, end)) = self.number(start, 1..=3) else {
+                continue;
+            };
+            if PICTURE_OR_CODEC.contains(&number) || !self.ends(end) {
+                continue;
+            }
+            let Some(episode) = self.episode(start, is_gap, None, number) else {
+                continue;
+            };
+            let padded = self.folded[start] == '0' && end > start + 1;
+            // The 2 of "Show 2 05" belongs to the title, also beside a show named "Show".
+            if padded
+                && self.skip(last, is_gap) == start
+                && found.last().is_some_and(|(_, padded)| !padded)
+            {
+                found.pop();
+            }
+            found.push((episode, padded));
+            last = end;
+            if found.len() == 8 {
+                break;
+            }
+        }
+        found
     }
 }
 
