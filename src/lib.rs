@@ -8,6 +8,7 @@ mod subtitles;
 mod sync;
 mod text;
 mod translations;
+mod videos;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -42,6 +43,7 @@ fn answer(request: &str) -> Result<String, String> {
         Some(("streak", _)) => streak::handle(&operation, payload),
         Some(("subtitles", _)) => return subtitles::handle(&operation, payload),
         Some(("sync", _)) => sync::handle(&operation, payload),
+        Some(("videos", _)) => videos::handle(&operation, payload),
         _ => Err("Unknown shared core operation".into()),
     }?;
     Ok(value.to_string())

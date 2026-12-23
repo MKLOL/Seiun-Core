@@ -1,0 +1,5 @@
+[
+  {"name": "numbers, then clips by title", "items": [["Making of", "Harbour", null, null], ["b", "Harbour", 2, 1], ["Harbour - 10", "harbour", null, 10], ["Creditless opening", "Harbour", 1, null], ["Harbour - 2", "Harbour", 1, 2], ["c", "Harbour", 0, 1]], "folders": [{"name": "Harbour", "titles": ["c", "Harbour - 2", "Harbour - 10", "b", "Creditless opening", "Making of"]}]},
+  {"name": "the same episode twice, by title", "items": [["Harbour 1 v10", "Harbour", 1, 1], ["Harbour 1 v9", "Harbour", null, 1]], "folders": [{"name": "Harbour", "titles": ["Harbour 1 v9", "Harbour 1 v10"]}]},
+  {"name": "shows by name and number, videos without one last", "items": [["x", "Tower 10", 1, 1], ["film", "", null, null], ["y", "arch", 1, 1], ["z", "Tower 2", 1, 1], ["w", "灯台", 1, 1]], "folders": [{"name": "arch", "titles": ["y"]}, {"name": "Tower 2", "titles": ["z"]}, {"name": "Tower 10", "titles": ["x"]}, {"name": "灯台", "titles": ["w"]}, {"titles": ["film"]}]}
+]
