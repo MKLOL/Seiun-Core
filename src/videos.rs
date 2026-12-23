@@ -35,6 +35,9 @@ struct Episodes {
     /// Shows known from somewhere else, such as Book Sync.
     #[serde(default)]
     shows: Vec<String>,
+    /// Answers doubtful numbers too, for a form that a person can still correct.
+    #[serde(default)]
+    doubtful: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -106,7 +109,10 @@ fn episodes(input: &Episodes) -> Vec<Option<Episode>> {
         .into_iter()
         .map(|guess| match guess {
             Guess::Certain(episode) => episode,
-            Guess::Doubtful(candidates, likely) => candidates.into_iter().find(known).or(likely),
+            Guess::Doubtful(candidates, likely) => {
+                let first = candidates.first().filter(|_| input.doubtful).cloned();
+                candidates.into_iter().find(known).or(likely).or(first)
+            }
         })
         .collect()
 }

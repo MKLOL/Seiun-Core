@@ -65,5 +65,10 @@
   {"name": "a known show is enough", "titles": ["Harbour 10", "Orbit 13"], "episodes": [["Harbour", null, 10], null], "shows": ["HARBOUR"]},
   {"name": "copies of one film are no neighbours", "titles": ["Paper Moon 3", "Paper Moon 3 [1080p]", "Paper Moon"], "episodes": [null, null, null]},
   {"name": "the number that changes is the episode", "titles": ["Area 88 11", "Area 88 12"], "episodes": [["Area 88", null, 11], ["Area 88", null, 12]]},
-  {"name": "parts of one episode stay together", "titles": ["Harbour 12 Part 02", "Harbour 13 Part 01"], "episodes": [["Harbour", null, 12], ["Harbour", null, 13]]}
+  {"name": "parts of one episode stay together", "titles": ["Harbour 12 Part 02", "Harbour 13 Part 01"], "episodes": [["Harbour", null, 12], ["Harbour", null, 13]]},
+  {"name": "for a form that a person can correct", "titles": ["Paper Moon 3"], "episodes": [["Paper Moon", null, 3]], "doubtful": true},
+  {"name": "for a form that a person can correct", "titles": ["Harbour 5"], "episodes": [["Harbour", null, 5]], "doubtful": true},
+  {"name": "for a form that a person can correct", "titles": ["Area 88 12"], "episodes": [["Area", null, 88]], "doubtful": true},
+  {"name": "for a form that a person can correct", "titles": ["Harbour 05"], "episodes": [["Harbour", null, 5]], "doubtful": true},
+  {"name": "for a form that a person can correct", "titles": ["Paper Moon"], "episodes": [null], "doubtful": true}
 ]

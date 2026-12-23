@@ -18,7 +18,7 @@ fn every_episode_case() {
         let shows = case.get("shows").cloned().unwrap_or(json!([]));
         let answer = call(
             "videos.episodes",
-            json!({ "titles": case["titles"], "shows": shows }),
+            json!({ "titles": case["titles"], "shows": shows, "doubtful": case["doubtful"] == true }),
         );
         let episodes: Value = answer
             .as_array()
