@@ -4,7 +4,10 @@ mod goals;
 mod manga;
 mod statistics_merge;
 mod streak;
+mod subtitles;
 mod sync;
+mod text;
+mod translations;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,24 +20,31 @@ struct Request {
     payload: Value,
 }
 
+/// Always answers with `{"value": …}` or `{"error": "…"}`, even where a rule fails unexpectedly.
 pub fn call(request: &str) -> String {
-    let result = serde_json::from_str::<Request>(request)
-        .map_err(|error| format!("Invalid shared core request: {error}"))
-        .and_then(|request| match request.operation.split_once('.') {
-            Some(("dictionary", _)) => dictionary::handle(&request.operation, request.payload),
-            Some(("conflicts", _)) => conflicts::handle(&request.operation, request.payload),
-            Some(("manga", _)) => manga::handle(&request.operation, request.payload),
-            Some(("statistics-merge", _)) => {
-                statistics_merge::handle(&request.operation, request.payload)
-            }
-            Some(("streak", _)) => streak::handle(&request.operation, request.payload),
-            Some(("sync", _)) => sync::handle(&request.operation, request.payload),
-            _ => Err("Unknown shared core operation".into()),
-        });
+    // Requests are plain text and nothing is kept between them, so a failed one leaves nothing broken behind.
+    let result = std::panic::catch_unwind(|| answer(request))
+        .unwrap_or_else(|_| Err("Shared core operation failed".into()));
     match result {
-        Ok(value) => json!({ "value": value }).to_string(),
+        Ok(value) => format!("{{\"value\":{value}}}"),
         Err(error) => json!({ "error": error }).to_string(),
     }
+}
+
+fn answer(request: &str) -> Result<String, String> {
+    let Request { operation, payload } = serde_json::from_str(request)
+        .map_err(|error| format!("Invalid shared core request: {error}"))?;
+    let value = match operation.split_once('.') {
+        Some(("dictionary", _)) => dictionary::handle(&operation, payload),
+        Some(("conflicts", _)) => conflicts::handle(&operation, payload),
+        Some(("manga", _)) => manga::handle(&operation, payload),
+        Some(("statistics-merge", _)) => statistics_merge::handle(&operation, payload),
+        Some(("streak", _)) => streak::handle(&operation, payload),
+        Some(("subtitles", _)) => return subtitles::handle(&operation, payload),
+        Some(("sync", _)) => sync::handle(&operation, payload),
+        _ => Err("Unknown shared core operation".into()),
+    }?;
+    Ok(value.to_string())
 }
 
 /// # Safety

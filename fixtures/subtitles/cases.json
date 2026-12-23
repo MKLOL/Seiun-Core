@@ -1,0 +1,931 @@
+[
+  {
+    "name": "byte order mark, Windows line ends, two lines",
+    "file": "srt",
+    "text": "﻿1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>おはよう</i>\r\n猫 &amp; 犬\r\n\r\n2\r\n00:00:04,000 --> 00:00:05,000\r\n次",
+    "cues": [
+      {
+        "ms": [
+          1500,
+          3000
+        ],
+        "text": "おはよう\n猫 & 犬"
+      },
+      {
+        "ms": [
+          4000,
+          5000
+        ],
+        "text": "次"
+      }
+    ]
+  },
+  {
+    "name": "old Mac line ends",
+    "file": "srt",
+    "text": "1\r00:00:01,000 --> 00:00:02,000\r一\r\r2\r00:00:03,000 --> 00:00:04,000\r二",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      }
+    ]
+  },
+  {
+    "name": "UTF-16",
+    "file": "srt",
+    "base64": "//4xAAoAMAAwADoAMAAwADoAMAAxACwAMAAwADAAIAAtAC0APgAgADAAMAA6ADAAMAA6ADAAMgAsADAAMAAwAAoA6JZgMA==",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "雨だ"
+      }
+    ]
+  },
+  {
+    "name": "Shift_JIS with characters that only Windows added",
+    "file": "srt",
+    "base64": "MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAyLDAwMAqHQCDu4IKigWA=",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "① 髙い～"
+      }
+    ]
+  },
+  {
+    "name": "neither encoding",
+    "file": "srt",
+    "base64": "MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAyLDAwMAr//w==",
+    "problem": {
+      "file": "source",
+      "reason": "encoding"
+    }
+  },
+  {
+    "name": "empty file",
+    "file": "srt",
+    "text": "",
+    "problem": {
+      "file": "source",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "no subtitles in it",
+    "file": "srt",
+    "text": "ただの文章です。\n",
+    "problem": {
+      "file": "source",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "ends before it starts",
+    "file": "srt",
+    "text": "1\n00:00:04,000 --> 00:00:03,000\n逆\n",
+    "problem": {
+      "file": "source",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "two joined files keep no mark",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n﻿2\n00:00:03,000 --> 00:00:04,000\n二\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      }
+    ]
+  },
+  {
+    "name": "WebVTT with header, note, identifier and settings",
+    "file": "vtt",
+    "text": "WEBVTT - 例\n\nNOTE ここは無視\n\nintro\n00:01.200 --> 00:03.400 align:start position:10%\n<v 太郎><c.jp>こんにちは</c>\n\n01:00:01.000 --> 01:00:02.000\n終わり\n",
+    "cues": [
+      {
+        "ms": [
+          1200,
+          3400
+        ],
+        "text": "こんにちは"
+      },
+      {
+        "ms": [
+          3601000,
+          3602000
+        ],
+        "text": "終わり"
+      }
+    ]
+  },
+  {
+    "name": "ruby keeps its readings beside the text",
+    "file": "vtt",
+    "text": "WEBVTT\n\n00:01.000 --> 00:03.000\n  彼は<ruby>食べ物<rp>(</rp><rt>たべもの</rt><rp>)</rp></ruby>と<RUBY>東<rt>とう</rt>京<rt>きょう</rt></RUBY>  ",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          3000
+        ],
+        "text": "彼は食べ物と東京",
+        "readings": [
+          [
+            2,
+            "食べ物",
+            "たべもの"
+          ],
+          [
+            6,
+            "東",
+            "とう"
+          ],
+          [
+            7,
+            "京",
+            "きょう"
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "name": "offsets count UTF-16 units",
+    "file": "vtt",
+    "text": "WEBVTT\n\n00:01.000 --> 00:02.000\n🌙<ruby>星<rt>ほし</rt></ruby>",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "🌙星",
+        "readings": [
+          [
+            2,
+            "星",
+            "ほし"
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "name": "unfinished markup stays as it is",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n<ruby>猫<rt>ねこ\n\n2\n00:00:03,000 --> 00:00:04,000\n3 < 5\n\n3\n00:00:05,000 --> 00:00:06,000\n<rubyx>犬</ruby>\n\n4\n00:00:07,000 --> 00:00:08,000\n<> 空\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "猫ねこ"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "3 < 5"
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "犬"
+      },
+      {
+        "ms": [
+          7000,
+          8000
+        ],
+        "text": "<> 空"
+      }
+    ]
+  },
+  {
+    "name": "entities are read once",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n&lt;笑&gt; &amp;lt;&nbsp;&quot;\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "<笑> &lt; &quot;"
+      }
+    ]
+  },
+  {
+    "name": "positioning tags and direction marks",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}上の字幕\n\n2\n00:00:03,000 --> 00:00:04,000\n&lrm;（男）はい&rlm;\n{\\an8\\pos(10,20)}<i>斜体</i>です{\\r}\n\n3\n00:00:05,000 --> 00:00:06,000\n{笑} &amp;lrm; {\\an8\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "上の字幕"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "（男）はい\n斜体です"
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "{笑} &lrm; {\\an8"
+      }
+    ]
+  },
+  {
+    "name": "a line of only tags is hidden but keeps its number",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n{\\an8}\n\n3\n00:00:05,000 --> 00:00:06,000\n三\n",
+    "translation": "3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 3
+      }
+    ]
+  },
+  {
+    "name": "missing blank lines between blocks",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n2\n00:00:03,000 --> 00:00:04,000\n二",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      }
+    ]
+  },
+  {
+    "name": "a number can be the text",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n100\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "100"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      }
+    ]
+  },
+  {
+    "name": "an ideographic space is a blank line",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n　\n2\n00:00:03,000 --> 00:00:04,000\n二",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      }
+    ]
+  },
+  {
+    "name": "a zero-width space keeps an empty line inside a subtitle",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n​\n二​",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一\n​\n二"
+      }
+    ]
+  },
+  {
+    "name": "invisible characters alone are nothing to show",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n​\n\n3\n00:00:05,000 --> 00:00:06,000\n&nbsp;\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      }
+    ]
+  },
+  {
+    "name": "playback order, shorter first, then file order",
+    "file": "srt",
+    "text": "1\n00:00:05,000 --> 00:00:06,000\n三\n\n2\n00:00:01,000 --> 00:00:09,000\n長い\n\n3\n00:00:01,000 --> 00:00:02,000\n短い\n\n4\n00:00:01,000 --> 00:00:02,000\n同時\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "短い",
+        "number": 1
+      },
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "同時",
+        "number": 2
+      },
+      {
+        "ms": [
+          1000,
+          9000
+        ],
+        "text": "長い",
+        "number": 3
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "number": 4
+      }
+    ]
+  },
+  {
+    "name": "times without hours, with a point, rounded",
+    "file": "srt",
+    "text": "1\n1:02.5 --> 01:03.0006\nあ\n\n2\n100:00:00,000 --> 100:00:01,000\nい",
+    "cues": [
+      {
+        "ms": [
+          62500,
+          63001
+        ],
+        "text": "あ"
+      },
+      {
+        "ms": [
+          360000000,
+          360001000
+        ],
+        "text": "い"
+      }
+    ]
+  },
+  {
+    "name": "times that are none",
+    "file": "srt",
+    "text": "1\n00:61:00,000 --> 00:62:00,000\n一\n\n2\n00:00:nan --> 00:00:05,000\n二\n\n3\n0x1:00:00,000 --> 02:00:00,000\n三\n\n4\n10000:00:00,000 --> 10000:00:01,000\n四\n\n5\n:00:01,000 --> 00:00:02,000\n五",
+    "problem": {
+      "file": "source",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "ASS with commas, breaks, comments and a drawing",
+    "file": "ass",
+    "text": "[Script Info]\nTitle: 例\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\i1}<テレビの声>\\N食べる, よ{メモ}\\hね\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an5\\p1}m 0 0 l 1 1\nComment: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,見せない\n[Fonts]\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,違う\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          4000
+        ],
+        "text": "<テレビの声>\n食べる, よ ね"
+      }
+    ]
+  },
+  {
+    "name": "SSA with its own columns and an unnamed one",
+    "file": "SSA",
+    "text": "[events]\nformat:Marked,,Start,End,Text\ndialogue: 0,,0:00:01.00,0:00:02.00,短い",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "短い"
+      }
+    ]
+  },
+  {
+    "name": "ASS lines outside the events",
+    "file": "ass",
+    "text": "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,外",
+    "problem": {
+      "file": "source",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "numbers in file order",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:08,000\n看板\n\n2\n00:00:01,000 --> 00:00:03,000\n挨拶\n",
+    "translation": "1\n00:00:01,000 --> 00:00:08,000\nSign\n\n2\n00:00:01,000 --> 00:00:03,000\nGreeting\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          3000
+        ],
+        "text": "挨拶",
+        "translation": "Greeting",
+        "number": 1
+      },
+      {
+        "ms": [
+          1000,
+          8000
+        ],
+        "text": "看板",
+        "translation": "Sign",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "numbers in playback order",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:08,000\n看板\n\n2\n00:00:01,000 --> 00:00:03,000\n挨拶\n",
+    "translation": "1\n00:00:01,000 --> 00:00:03,000\nGreeting\n\n2\n00:00:01,000 --> 00:00:08,000\nSign\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          3000
+        ],
+        "text": "挨拶",
+        "translation": "Greeting",
+        "number": 1
+      },
+      {
+        "ms": [
+          1000,
+          8000
+        ],
+        "text": "看板",
+        "translation": "Sign",
+        "number": 2
+      }
+    ]
+  },
+  {
+    "name": "never both orders in one file",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:08,000\n看板\n\n2\n00:00:01,000 --> 00:00:03,000\n挨拶\n",
+    "translation": "2\n00:00:01,000 --> 00:00:08,000\nSign\n\n1\n00:00:01,000 --> 00:00:08,000\nAgain\n",
+    "problem": {
+      "file": "translation",
+      "reason": "timing",
+      "cue": 1
+    }
+  },
+  {
+    "name": "partial, with notes",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n猫\n\n2\n00:00:03,000 --> 00:00:04,000\n犬\n",
+    "translation": "﻿2\r\n00:00:03,000 --> 00:00:04,000\r\nDog\r\nNote: x\r\n\r\n\r\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "猫"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "犬",
+        "translation": "Dog\nNote: x"
+      }
+    ]
+  },
+  {
+    "name": "the file starts at 0",
+    "file": "srt",
+    "text": "0\n00:00:01,000 --> 00:00:02,000\n零\n\n1\n00:00:03,000 --> 00:00:04,000\n一\n\n2\n00:00:05,000 --> 00:00:06,000\n二\n",
+    "translation": "0\n00:00:01,000 --> 00:00:02,000\nZero\n\n1\n00:00:03,000 --> 00:00:04,000\nOne\n\n2\n00:00:05,000 --> 00:00:06,000\nTwo\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "零",
+        "translation": "Zero",
+        "number": 1
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 2
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "二",
+        "translation": "Two",
+        "number": 3
+      }
+    ]
+  },
+  {
+    "name": "its own numbers across empty and zero-length lines",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n\n\n3\n00:00:05,000 --> 00:00:06,000\n三\n\n4\n00:00:07,000 --> 00:00:07,000\n長さなし\n\n5\n00:00:08,000 --> 00:00:09,000\n五\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\n\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n\n4\n00:00:07,000 --> 00:00:07,000\nNone\n\n5\n00:00:08,000 --> 00:00:09,000\nFive\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "translation": "One",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      },
+      {
+        "ms": [
+          8000,
+          9000
+        ],
+        "text": "五",
+        "translation": "Five",
+        "number": 3
+      }
+    ]
+  },
+  {
+    "name": "text for a line without any",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n\n\n3\n00:00:05,000 --> 00:00:06,000\n三\n\n4\n00:00:07,000 --> 00:00:07,000\n長さなし\n\n5\n00:00:08,000 --> 00:00:09,000\n五\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nSomething\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "problem": {
+      "file": "translation",
+      "reason": "text",
+      "cue": 2
+    }
+  },
+  {
+    "name": "a shown line left blank",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n\n\n3\n00:00:05,000 --> 00:00:06,000\n三\n\n4\n00:00:07,000 --> 00:00:07,000\n長さなし\n\n5\n00:00:08,000 --> 00:00:09,000\n五\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\n\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "problem": {
+      "file": "translation",
+      "reason": "text",
+      "cue": 1
+    }
+  },
+  {
+    "name": "shifted by one millisecond",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,001\nOne\n",
+    "problem": {
+      "file": "translation",
+      "reason": "timing",
+      "cue": 1
+    }
+  },
+  {
+    "name": "a number the file does not have",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "9\n00:00:01,000 --> 00:00:02,000\nOne\n",
+    "problem": {
+      "file": "translation",
+      "reason": "number",
+      "cue": 9
+    }
+  },
+  {
+    "name": "the same number twice",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n1\n00:00:01,000 --> 00:00:02,000\nOne\n",
+    "problem": {
+      "file": "translation",
+      "reason": "duplicate",
+      "cue": 1
+    }
+  },
+  {
+    "name": "a missing blank line",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\nOne\n2\n00:00:03,000 --> 00:00:04,000\nTwo",
+    "problem": {
+      "file": "translation",
+      "reason": "text",
+      "cue": 1
+    }
+  },
+  {
+    "name": "a code fence around it",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "```srt\n1\n00:00:01,000 --> 00:00:02,000\nOne\n```",
+    "problem": {
+      "file": "translation",
+      "reason": "block"
+    }
+  },
+  {
+    "name": "a number alone",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "1\n",
+    "problem": {
+      "file": "translation",
+      "reason": "block",
+      "cue": 1
+    }
+  },
+  {
+    "name": "nothing but numbers and times",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translation": "1\n00:00:01,000 --> 00:00:02,000\n\n",
+    "problem": {
+      "file": "translation",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "a translation is always UTF-8",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n",
+    "translationBase64": "MQowMDowMDowMSwwMDAgLS0+IDAwOjAwOjAyLDAwMAqW8w==",
+    "problem": {
+      "file": "translation",
+      "reason": "encoding"
+    }
+  },
+  {
+    "name": "a chosen file that fits two simultaneous lines",
+    "file": "srt",
+    "text": "1\n00:00:00,000 --> 00:00:05,000\n甲\n\n2\n00:00:00,000 --> 00:00:03,000\n乙\n\n3\n00:00:00,000 --> 00:00:03,000\n丙\n",
+    "translation": "2\n00:00:00,000 --> 00:00:03,000\nSecond\n",
+    "imported": true,
+    "problem": {
+      "file": "translation",
+      "reason": "ambiguous",
+      "cue": 2
+    }
+  },
+  {
+    "name": "the apps' own files count in playback order",
+    "file": "srt",
+    "text": "1\n00:00:00,000 --> 00:00:05,000\n甲\n\n2\n00:00:00,000 --> 00:00:03,000\n乙\n\n3\n00:00:00,000 --> 00:00:03,000\n丙\n",
+    "translation": "2\n00:00:00,000 --> 00:00:03,000\nSecond\n",
+    "cues": [
+      {
+        "ms": [
+          0,
+          3000
+        ],
+        "text": "乙",
+        "number": 1
+      },
+      {
+        "ms": [
+          0,
+          3000
+        ],
+        "text": "丙",
+        "translation": "Second",
+        "number": 2
+      },
+      {
+        "ms": [
+          0,
+          5000
+        ],
+        "text": "甲",
+        "number": 3
+      }
+    ]
+  },
+  {
+    "name": "one more line settles the order",
+    "file": "srt",
+    "text": "1\n00:00:00,000 --> 00:00:05,000\n甲\n\n2\n00:00:00,000 --> 00:00:03,000\n乙\n\n3\n00:00:00,000 --> 00:00:03,000\n丙\n",
+    "translation": "1\n00:00:00,000 --> 00:00:05,000\nFirst\n\n2\n00:00:00,000 --> 00:00:03,000\nSecond\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          0,
+          3000
+        ],
+        "text": "乙",
+        "translation": "Second",
+        "number": 1
+      },
+      {
+        "ms": [
+          0,
+          3000
+        ],
+        "text": "丙",
+        "number": 2
+      },
+      {
+        "ms": [
+          0,
+          5000
+        ],
+        "text": "甲",
+        "translation": "First",
+        "number": 3
+      }
+    ]
+  },
+  {
+    "name": "numbers that restart cannot name a line",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n二\n\n1\n00:00:05,000 --> 00:00:06,000\n三\n",
+    "translation": "3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "imported": true,
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      },
+      {
+        "ms": [
+          3000,
+          4000
+        ],
+        "text": "二"
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three"
+      }
+    ]
+  },
+  {
+    "name": "chosen, but only for a line that is never shown",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n{\\an8}\n",
+    "translation": "2\n00:00:03,000 --> 00:00:04,000\nTags\n",
+    "imported": true,
+    "problem": {
+      "file": "translation",
+      "reason": "empty"
+    }
+  },
+  {
+    "name": "saved for a line that is no longer shown",
+    "file": "srt",
+    "text": "1\n00:00:01,000 --> 00:00:02,000\n一\n\n2\n00:00:03,000 --> 00:00:04,000\n{\\an8}\n",
+    "translation": "2\n00:00:03,000 --> 00:00:04,000\nTags\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一"
+      }
+    ]
+  },
+  {
+    "name": "saved while an invisible line still counted",
+    "file": "vtt",
+    "text": "WEBVTT\n\n00:01.000 --> 00:02.000\n一\n\n00:03.000 --> 00:04.000\n​\n\n00:05.000 --> 00:06.000\n三",
+    "translation": "3\n00:00:05,000 --> 00:00:06,000\nThree\n",
+    "cues": [
+      {
+        "ms": [
+          1000,
+          2000
+        ],
+        "text": "一",
+        "number": 1
+      },
+      {
+        "ms": [
+          5000,
+          6000
+        ],
+        "text": "三",
+        "translation": "Three",
+        "number": 2
+      }
+    ]
+  }
+]

@@ -12,12 +12,15 @@ Code, package and class names still use the library's earlier name, Sui.
 | Folder | What it does |
 | --- | --- |
 | `native/` | Dated streak goals and streak calculation in C++, with a C interface for Rust, Swift and JNI. |
-| `src/` | Rust rules for reading statistics, sync and merging, and the JSON entry point both readers call. |
+| `src/` | Rust rules for reading statistics, sync and merging, for subtitle files, and the JSON entry point both readers call. |
 | `swift-dictionary/` | The Swift side of dictionary lookup: which word a tap means, conjugations, names, and popup entries. |
 | `android/java/` | The same tap rules in Java, plus dictionary downloads and checks of an update's identity and signature. |
 | `apple/` | Swift helpers for downloads, streak goals and popup web views, and the shared popup scripts and styles. |
 | `swift-dictionary/JapaneseBoundary.bin` | 65,536 weights that rank possible word boundaries. Both platforms use the same file. |
 | `fixtures/`, `tests/` | Cases that every implementation has to pass. |
+
+Readings in brackets are folded by each app itself, because that runs while a subtitle is laid out. So does finding the lines
+for the current moment. `inline-readings.json` and `playback.json` in `fixtures/subtitles/` keep them equal.
 
 The apps own their storage, screens and platform code. The dictionary engine is
 [hoshidicts](https://github.com/Manhhao/hoshidicts), a separate project.

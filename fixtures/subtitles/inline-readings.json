@@ -1,0 +1,11 @@
+[
+  {"name": "a name", "text": "湊(みなと)君が来た", "shown": "湊君が来た", "readings": [["湊", "みなと"]]},
+  {"name": "a full name with a space", "text": "（高梨光彦(たかなし みつひこ)）", "shown": "（高梨光彦）", "readings": [["高梨光彦", "たかなしみつひこ"]]},
+  {"name": "wide brackets and a rare character", "text": "𠮷野（よしの）へ行く", "shown": "𠮷野へ行く", "readings": [["𠮷野", "よしの"]]},
+  {"name": "katakana, repeated and small characters", "text": "三ヶ月(さんかげつ)、佐々木(ササキ)", "shown": "三ヶ月、佐々木", "readings": [["三ヶ月", "さんかげつ"], ["佐々木", "ササキ"]]},
+  {"name": "only the characters in front belong to it", "text": "食べ物(もの)と水(みず)", "shown": "食べ物と水", "readings": [["物", "もの"], ["水", "みず"]]},
+  {"name": "a speaker or a sound is no reading", "text": "（あゆみ）東京（駅）", "shown": "（あゆみ）東京（駅）", "readings": []},
+  {"name": "kana in brackets after kana stay", "text": "そう（ね）だよ", "shown": "そう（ね）だよ", "readings": []},
+  {"name": "nothing in the brackets", "text": "東京()と京都( )", "shown": "東京()と京都( )", "readings": []},
+  {"name": "across lines", "text": "湊(みなと)\n海(うみ)", "shown": "湊\n海", "readings": [["湊", "みなと"], ["海", "うみ"]]}
+]
