@@ -1,0 +1,301 @@
+{
+  "baseline": "0ae7fb34",
+  "cases": [
+    {
+      "name": "equal stamp follows the caller's order",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "reversing tied rows reverses regular winner",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "per-book legacy merge resolves the tie by content",
+      "kind": "reading",
+      "legacy": true,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ],
+      "recordText": [
+        "ReadingStatistics(title=Portable history, dateKey=2026-11-07, charactersRead=25, readingTime=600.0, minReadingSpeed=0, altMinReadingSpeed=0, lastReadingSpeed=0, maxReadingSpeed=0, lastStatisticModified=100, deviceId=phone, deviceName=null, readingTimeByHour={}, timeZone=null, importedBaseline=null, mangaPageSeconds={}, readingTimeByZone={})",
+        "ReadingStatistics(title=Portable history, dateKey=2026-11-07, charactersRead=25, readingTime=900.0, minReadingSpeed=0, altMinReadingSpeed=0, lastReadingSpeed=0, maxReadingSpeed=0, lastStatisticModified=100, deviceId=phone, deviceName=null, readingTimeByHour={}, timeZone=null, importedBaseline=null, mangaPageSeconds={}, readingTimeByZone={})"
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "legacy tie compares full timing and zone fields",
+      "kind": "reading",
+      "legacy": true,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"timeZone":"Asia/Tokyo"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ],
+      "recordText": [
+        "ReadingStatistics(title=Portable history, dateKey=2026-11-07, charactersRead=25, readingTime=600.0, minReadingSpeed=0, altMinReadingSpeed=0, lastReadingSpeed=0, maxReadingSpeed=0, lastStatisticModified=100, deviceId=phone, deviceName=null, readingTimeByHour={2026-11-07T03:00=420.0}, timeZone=Asia/Tokyo, importedBaseline=null, mangaPageSeconds={}, readingTimeByZone={})",
+        "ReadingStatistics(title=Portable history, dateKey=2026-11-07, charactersRead=25, readingTime=600.0, minReadingSpeed=0, altMinReadingSpeed=0, lastReadingSpeed=0, maxReadingSpeed=0, lastStatisticModified=100, deviceId=phone, deviceName=null, readingTimeByHour={2026-11-07T03:00=420.0}, timeZone=null, importedBaseline=null, mangaPageSeconds={}, readingTimeByZone={Asia/Tokyo={2026-11-07T03:00=420.0}})"
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ]
+    },
+    {
+      "name": "newer counters win independently of first row",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":900.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":"phone"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "a missing legacy device and empty ID share one bucket",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":30.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":20.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":""},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":80.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"tablet"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":20.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":""},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":80.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"tablet"}
+      ]
+    },
+    {
+      "name": "separate devices survive same day",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":60.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"tablet"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":60.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"tablet"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "richer hour evidence survives both input orders",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"timeZone":"Asia/Tokyo"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ]
+    },
+    {
+      "name": "an older client cannot erase split time zones",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"timeZone":"Asia/Tokyo"}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ]
+    },
+    {
+      "name": "a tied winner keeps timezone only when its counters match",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":26,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","readingTimeByHour":{"2026-11-07T03:00":420.0},"readingTimeByZone":{"Asia/Tokyo":{"2026-11-07T03:00":420.0}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone"}
+      ]
+    },
+    {
+      "name": "append-only histograms merge by max and never count retries twice",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":100,"deviceId":"phone","mangaPageSeconds":{"6":4,"8":1}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":"phone","mangaPageSeconds":{"6":3,"12":2}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":"phone","mangaPageSeconds":{"6":3,"12":2}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":25,"readingTime":600.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":101,"deviceId":"phone","mangaPageSeconds":{"6":4,"8":1,"12":2}}
+      ]
+    },
+    {
+      "name": "one imported row removes counters it already includes",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":800,"readingTime":880.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":3272,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","readingTimeByHour":{"2026-11-07T03:00":530.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "independent imported checkpoints combine without double counting",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":151,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"tablet":{"charactersRead":200,"readingTime":240.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T04:00":240.0},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":600,"readingTime":640.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":3375,"maxReadingSpeed":0,"lastStatisticModified":151,"deviceId":"hoshi:ttu","readingTimeByHour":{"2026-11-07T03:00":530.0,"2026-11-07T04:00":110.0},"timeZone":"America/New_York","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"},"tablet":{"charactersRead":200,"readingTime":240.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T04:00":240.0},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "same-source checkpoint retains first when precise counters tie",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{},"timeZone":"America/New_York"}}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":800,"readingTime":880.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":3272,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "same-source checkpoint keeps timed hours if timed copy comes first",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":800,"readingTime":880.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":3272,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","readingTimeByHour":{"2026-11-07T03:00":530.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "newer import source wins even when the local revision ties",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":142,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":3240,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":142,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{}}}
+      ]
+    },
+    {
+      "name": "cleared imported day keeps its zero counters and later stamp",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":120.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}},
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":160,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":0,"readingTime":0.0,"sourceModified":0,"readingTimeByHour":{},"timeZone":null,"includedDevices":{}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":0,"readingTime":0.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":160,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":0,"readingTime":0.0,"sourceModified":0,"readingTimeByHour":{},"timeZone":null,"includedDevices":{}}}
+      ]
+    },
+    {
+      "name": "residual ignores incomplete legacy hours and negative free time",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":1100.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":800,"readingTime":0.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":1000.0,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":650.0,"2026-11-07T04:00":350.0},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":1100.0,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":120.0},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "fractional residual retains Android's exact binary rounding",
+      "kind": "reading",
+      "legacy": false,
+      "rows": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":900,"readingTime":1000.0,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":0,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","importedBaseline":{"charactersRead":900,"readingTime":0.10000000000000013,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":0.10000000000000013},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":0.10000000000000002,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":0.10000000000000002},"timeZone":"America/New_York"}}}}
+      ],
+      "expected": [
+        {"title":"Portable history","dateKey":"2026-11-07","charactersRead":800,"readingTime":1.1102230246251565e-16,"minReadingSpeed":0,"altMinReadingSpeed":0,"lastReadingSpeed":2147483647,"maxReadingSpeed":0,"lastStatisticModified":150,"deviceId":"hoshi:ttu","readingTimeByHour":{"2026-11-07T03:00":1.1102230246251565e-16},"timeZone":"America/New_York","importedBaseline":{"charactersRead":900,"readingTime":0.10000000000000013,"sourceModified":141,"readingTimeByHour":{"2026-11-07T03:00":0.10000000000000013},"timeZone":"America/New_York","includedDevices":{"phone":{"charactersRead":100,"readingTime":0.10000000000000002,"lastStatisticModified":123,"readingTimeByHour":{"2026-11-07T03:00":0.10000000000000002},"timeZone":"America/New_York"}}}}
+      ]
+    },
+    {
+      "name": "OCR tie first wins",
+      "kind": "manga-text",
+      "legacy": false,
+      "rows": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"phone","deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":900,"lastModified":100,"deviceId":"phone","deviceName":"name"}
+      ],
+      "expected": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"phone","deviceName":"name"}
+      ]
+    },
+    {
+      "name": "OCR legacy tie resolves by content",
+      "kind": "manga-text",
+      "legacy": true,
+      "rows": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"phone","deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":900,"lastModified":100,"deviceId":"phone","deviceName":"name"}
+      ],
+      "recordText": [
+        "MangaTextStatistic(dateKey=2026-11-07, charactersRead=313, lastModified=100, deviceId=phone, deviceName=name)",
+        "MangaTextStatistic(dateKey=2026-11-07, charactersRead=900, lastModified=100, deviceId=phone, deviceName=name)"
+      ],
+      "expected": [
+        {"dateKey":"2026-11-07","charactersRead":900,"lastModified":100,"deviceId":"phone","deviceName":"name"}
+      ]
+    },
+    {
+      "name": "OCR latest wins and other devices remain",
+      "kind": "manga-text",
+      "legacy": false,
+      "rows": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"tablet","deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"phone","deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":1,"lastModified":101,"deviceId":"phone","deviceName":"name"}
+      ],
+      "expected": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceId":"tablet","deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":1,"lastModified":101,"deviceId":"phone","deviceName":"name"}
+      ]
+    },
+    {
+      "name": "OCR device-less legacy rows share a bucket",
+      "kind": "manga-text",
+      "legacy": false,
+      "rows": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":100,"deviceName":"name"},
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":101,"deviceId":"","deviceName":"name"}
+      ],
+      "expected": [
+        {"dateKey":"2026-11-07","charactersRead":313,"lastModified":101,"deviceId":"","deviceName":"name"}
+      ]
+    }
+  ]
+}

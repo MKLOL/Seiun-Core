@@ -1,0 +1,66 @@
+mod conflicts;
+mod dictionary;
+mod goals;
+mod manga;
+mod statistics_merge;
+mod streak;
+mod sync;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::ffi::{CStr, CString, c_char};
+use std::ptr;
+
+#[derive(Deserialize)]
+struct Request {
+    operation: String,
+    payload: Value,
+}
+
+pub fn call(request: &str) -> String {
+    let result = serde_json::from_str::<Request>(request)
+        .map_err(|error| format!("Invalid shared core request: {error}"))
+        .and_then(|request| match request.operation.split_once('.') {
+            Some(("dictionary", _)) => dictionary::handle(&request.operation, request.payload),
+            Some(("conflicts", _)) => conflicts::handle(&request.operation, request.payload),
+            Some(("manga", _)) => manga::handle(&request.operation, request.payload),
+            Some(("statistics-merge", _)) => {
+                statistics_merge::handle(&request.operation, request.payload)
+            }
+            Some(("streak", _)) => streak::handle(&request.operation, request.payload),
+            Some(("sync", _)) => sync::handle(&request.operation, request.payload),
+            _ => Err("Unknown shared core operation".into()),
+        });
+    match result {
+        Ok(value) => json!({ "value": value }).to_string(),
+        Err(error) => json!({ "error": error }).to_string(),
+    }
+}
+
+/// # Safety
+/// A non-null request must be a valid NUL-terminated string for this call.
+/// The returned pointer belongs to the caller and must be freed with `hoshi_core_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hoshi_core_call(request: *const c_char) -> *mut c_char {
+    if request.is_null() {
+        return ptr::null_mut();
+    }
+    let response = std::panic::catch_unwind(|| {
+        let request = unsafe { CStr::from_ptr(request) };
+        match request.to_str() {
+            Ok(input) => call(input),
+            Err(_) => json!({ "error": "Invalid shared core request encoding" }).to_string(),
+        }
+    })
+    .unwrap_or_else(|_| json!({ "error": "Shared core operation failed" }).to_string());
+    CString::new(response).map_or(ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// A non-null response must be a live result of `hoshi_core_call`. Free it once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hoshi_core_free(response: *mut c_char) {
+    if !response.is_null() {
+        drop(unsafe { CString::from_raw(response) });
+    }
+}

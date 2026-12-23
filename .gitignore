@@ -1,0 +1,4 @@
+/target/
+.build/
+.swiftpm/
+.DS_Store

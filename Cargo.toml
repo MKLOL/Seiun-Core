@@ -1,0 +1,22 @@
+[package]
+name = "sui-study-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+# Retain the existing static-library and Rust ABI used by the two reader apps.
+name = "hoshi_core"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+# Both app lockfiles must use the same calendar and time zone rules.
+chrono = { version = "=0.4.45", default-features = false, features = ["std", "serde"] }
+chrono-tz = "=0.10.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[build-dependencies]
+cc = "1"

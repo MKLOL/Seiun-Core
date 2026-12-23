@@ -1,0 +1,64 @@
+# Seiun Core
+
+The study logic shared by [Seiun for Android](https://github.com/MKLOL/Hoshi-Reader-Android) and
+[Seiun for iPhone and iPad](https://github.com/MKLOL/Seiun-iOS), Japanese immersion apps for manga, books, video and
+podcasts. Both apps include this repository as a Git submodule and are built from the same rules, so a word tap, a reading
+streak or a sync conflict has the same result everywhere.
+
+Code, package and class names still use the library's earlier name, Sui.
+
+## What is inside
+
+| Folder | What it does |
+| --- | --- |
+| `native/` | Dated streak goals and streak calculation in C++, with a C interface for Rust, Swift and JNI. |
+| `src/` | Rust rules for reading statistics, sync and merging, and the JSON entry point both readers call. |
+| `swift-dictionary/` | The Swift side of dictionary lookup: which word a tap means, conjugations, names, and popup entries. |
+| `android/java/` | The same tap rules in Java, plus dictionary downloads and checks of an update's identity and signature. |
+| `apple/` | Swift helpers for downloads, streak goals and popup web views, and the shared popup scripts and styles. |
+| `swift-dictionary/JapaneseBoundary.bin` | 65,536 weights that rank possible word boundaries. Both platforms use the same file. |
+| `fixtures/`, `tests/` | Cases that every implementation has to pass. |
+
+The apps own their storage, screens and platform code. The dictionary engine is
+[hoshidicts](https://github.com/Manhhao/hoshidicts), a separate project.
+
+## Use it
+
+Add the repository as a submodule and pin a commit:
+
+```bash
+git submodule add https://github.com/MKLOL/Seiun-Core.git shared/seiun-core
+```
+
+- **Rust:** depend on the package by path.
+- **Swift:** add the package in `Package.swift`. For dictionary taps, compile `swift-dictionary/` into the app next to the
+  hoshidicts binding and copy `JapaneseBoundary.bin` into the app bundle.
+- **Android:** add `android/java` as a source folder and package `JapaneseBoundary.bin` at the root of the assets.
+
+For a tap, call `lookupTapAsync` with a short prefix from `JapaneseTap.context` and the text from the tap onwards. Use the
+first result's matched text for the highlight. Typed searches and links inside dictionaries use an ordinary lookup.
+
+## Change it
+
+1. Change the rule and its test here, in every language that implements it.
+2. Run the tests:
+
+   ```bash
+   cargo test --locked
+   swift test
+   python3 tests/test_consumer_updates.py
+   python3 tests/test_tap_tools.py
+   ```
+
+   See [the tap cases](tests/tap-ranking) for the Java and Swift comparison, and
+   [the replay tools](tools/tap-boundaries) for measuring a new set of weights.
+3. Push the commit, then update the pinned commit in each app. `tools/update-consumers.py` can do this for several
+   checkouts at once.
+
+## Streak history
+
+A goal edit takes effect on the current study-day label calculated by the app, including its reset hour. On the first edit the library saves the previously configured minimum as the baseline for older activity. A day's threshold stays effective until the next dated edit. Synced histories merge by date and edit time, with deterministic tie breaking. Legacy clients can continue reading the current numeric minimum. Older builds that only stored one minimum cannot reconstruct changes made before the dated history existed.
+
+## License
+
+GNU General Public License v3.0. See [LICENSE](LICENSE). Files adapted from GPL-2.0-or-later code say so at the top.

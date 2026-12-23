@@ -1,0 +1,44 @@
+[
+  {
+    "id": "jmdict",
+    "name": "JMdict",
+    "type": "Term",
+    "description": "Term",
+    "indexUrl": "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english_without_proper_names.json",
+    "repository": "yomidevs/jmdict-yomitan",
+    "asset": "JMdict_english_without_proper_names.zip",
+    "appleIndexUrl": "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMdict_english.json",
+    "starter": true
+  },
+  {
+    "id": "jmnedict",
+    "name": "JMnedict",
+    "type": "Term",
+    "description": "Names",
+    "indexUrl": "https://github.com/yomidevs/jmdict-yomitan/releases/latest/download/JMnedict.json",
+    "repository": "yomidevs/jmdict-yomitan",
+    "asset": "JMnedict.zip",
+    "starter": false
+  },
+  {
+    "id": "jiten",
+    "name": "Jiten",
+    "type": "Frequency",
+    "description": "Frequency",
+    "indexUrl": "https://api.jiten.moe/api/frequency-list/index",
+    "repository": "",
+    "asset": "",
+    "downloadUrl": "https://api.jiten.moe/api/frequency-list/download",
+    "starter": true
+  },
+  {
+    "id": "jitendex",
+    "name": "Jitendex",
+    "type": "Term",
+    "description": "Term",
+    "indexUrl": "https://jitendex.org/static/yomitan.json",
+    "repository": "stephenmk/stephenmk.github.io",
+    "asset": "jitendex-yomitan.zip",
+    "starter": false
+  }
+]

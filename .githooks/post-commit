@@ -1,0 +1,13 @@
+#!/bin/sh
+# Git exports its repository and index to hooks. Each consumer needs its own.
+set -eu
+root=$(git rev-parse --show-toplevel)
+if ! git config --local --get-all sui.consumer >/dev/null; then
+    exit 0
+fi
+if ! git branch -r --contains HEAD --list 'origin/*' | grep -q .; then
+    echo "Core committed locally. Use python3 tools/update-consumers.py --publish to publish and stage compatible pins." >&2
+    exit 0
+fi
+unset $(git rev-parse --local-env-vars)
+exec python3 "$root/tools/update-consumers.py"
