@@ -411,7 +411,7 @@ struct SubtitleFiles {
 
 #[derive(Serialize)]
 struct SubtitleFilesOutput {
-    /// For each file: `japanese`, `translation`, or nothing where it holds no subtitles.
+    /// For each file: `translation` or `japanese` by its own name, or nothing where it holds no subtitles.
     roles: Vec<Option<&'static str>>,
     /// For each video: the places of its files in the list above.
     videos: Vec<VideoFiles>,
@@ -423,6 +423,10 @@ struct VideoFiles {
     japanese: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     translation: Option<usize>,
+    /// Named after the video, but marked with another language, as in `Video.en.srt`. Not Japanese, and
+    /// without `translated` in its name not known to have the lines of the Japanese file either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other: Option<usize>,
 }
 
 struct SubtitleName<'a> {
@@ -464,6 +468,28 @@ fn rank(stem: &str) -> u8 {
     } else {
         2
     }
+}
+
+/// Whether what follows the video's name marks another language: `.en`, `[English SDH]`, `.pt-br.forced`.
+/// Only a whole part between points or brackets counts, so ` - The English Teacher` is a title.
+fn is_other_language(suffix: &str) -> bool {
+    const LANGUAGES: &str = " en eng english de ger deu german deutsch fr fre fra french es spa esp spanish it ita \
+        italian pt por pob portuguese ru rus russian zh chi zho chs cht sc tc chinese ko kor korean ar ara arabic pl pol \
+        polish nl dut nld dutch tr tur turkish vi vie vietnamese th tha thai id ind indonesian ms may msa malay hi hin \
+        hindi sv swe swedish da dan danish no nor nob norwegian fi fin finnish cs cze ces czech hu hun hungarian ro rum \
+        ron romanian el gre ell greek he heb hebrew uk ukr ukrainian bg bul bulgarian ";
+    const DETAILS: &str = " us gb uk br cn tw hk hans hant latam la sdh cc forced full signs songs sub subs subtitles ";
+    let lists = |list: &str, word: &str| list.contains(&format!(" {word} "));
+    let mut other = false;
+    for part in suffix.split(['.', '[', ']', '(', ')']) {
+        let mut words = part.split([' ', '_', '-']).filter(|word| !word.is_empty());
+        let Some(first) = words.next() else { continue };
+        if ["ja", "jp", "jpn", "japanese"].contains(&first) {
+            return false;
+        }
+        other |= lists(LANGUAGES, first) && words.all(|word| lists(DETAILS, word));
+    }
+    other
 }
 
 fn subtitle_files(input: &SubtitleFiles) -> SubtitleFilesOutput {
@@ -508,10 +534,16 @@ fn subtitle_files(input: &SubtitleFiles) -> SubtitleFilesOutput {
         let longest = ends
             .chain([file.stem.len()])
             .rfind(|end| videos.contains_key(&file.stem[..*end]));
-        if let Some(found) = longest.and_then(|end| videos.get_mut(&file.stem[..end])) {
-            if better(index, found.japanese, rank) {
-                found.japanese = Some(index);
+        let Some(end) = longest else { continue };
+        let Some(found) = videos.get_mut(&file.stem[..end]) else {
+            continue;
+        };
+        if is_other_language(&file.stem[end..]) {
+            if better(index, found.other, |_| 0) {
+                found.other = Some(index);
             }
+        } else if better(index, found.japanese, rank) {
+            found.japanese = Some(index);
         }
     }
     SubtitleFilesOutput {
