@@ -210,14 +210,75 @@ struct Forecast {
     history_books: usize,
 }
 
-// Estimate the work in a page, allowing for artwork and navigation even without text.
-// Cap OCR spikes (copyright pages, ads) and the effect of changing text density.
+// Relative reading effort, not seconds. Group similar pages by doubling text
+// counts. Blend across each boundary so small OCR edits or changes to a prior
+// book's average don't switch a whole bucket at once.
 fn page_load(characters: f64) -> f64 {
-    20.0 + characters.clamp(0.0, 400.0)
+    if characters <= 0.0 {
+        return 5.0;
+    }
+    let mut load = 20.0 + 4.0;
+    for (boundary, next) in [
+        (8.0, 12.0),
+        (16.0, 24.0),
+        (32.0, 48.0),
+        (64.0, 96.0),
+        (128.0, 192.0),
+        (256.0, 250.0),
+    ] {
+        let margin = boundary / 16.0;
+        if characters <= boundary - margin {
+            break;
+        }
+        let fraction = ((characters - boundary) / (2.0 * margin) + 0.5).min(1.0);
+        load += fraction * (20.0 + next - load);
+    }
+    load
 }
 
-fn average_load(pages: &[i64]) -> f64 {
-    pages.iter().map(|&n| page_load(n as f64)).sum::<f64>() / pages.len() as f64
+fn average_load(text: &[i64], pages: std::ops::Range<usize>, mean_chars: f64) -> f64 {
+    // Extreme OCR counts at the ends of a volume often come from credits.
+    // Only discount outliers relative to this book, and keep dense story pages.
+    let edge = text.len() / 20;
+    let threshold = (4.0 * mean_chars).max(320.0);
+    let count = pages.len();
+    pages
+        .map(|i| {
+            let chars = text[i] as f64;
+            let load = page_load(chars);
+            if (i < edge || i >= text.len() - edge) && chars > threshold {
+                let discount = ((chars / threshold - 1.0) * 4.0).min(1.0);
+                load - discount * (load - 20.0)
+            } else {
+                load
+            }
+        })
+        .sum::<f64>()
+        / count as f64
+}
+
+/// Typical seconds per page and the equivalent number of pages of prior evidence.
+/// Each volume gets one vote. Winsorizing around the median keeps a single unusual
+/// book from setting the pace while letting the other rates inform the estimate.
+fn history_pace(rates: &mut [f64]) -> (f64, f64) {
+    let count = rates.len();
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    rates.sort_unstable_by(f64::total_cmp);
+    let median = rates[(count - 1) / 2] * 0.5 + rates[count / 2] * 0.5;
+    if count < 3 {
+        // A pair cannot identify an outlier. Treat it as one weak reference.
+        return (median, 10.0);
+    }
+
+    let mean = rates
+        .iter()
+        .map(|rate| rate.clamp(median * 0.5, median * 1.5) / count as f64)
+        .sum();
+    // Once there is a robust center, give 20 pages of evidence per volume.
+    // Cap this so the current volume can outweigh even a very large library.
+    (mean, 20.0 * count.min(5) as f64)
 }
 
 impl Progress {
@@ -230,11 +291,10 @@ impl Progress {
             return None;
         }
         let index = position as usize - 1;
-        let upcoming = average_load(&text[index..text.len() - 1]);
+        let mean_chars = text.iter().map(|&v| v.max(0) as f64).sum::<f64>() / text.len() as f64;
+        let upcoming = average_load(text, index..text.len() - 1, mean_chars);
         let adjust = |load: f64| (upcoming / load).clamp(2.0 / 3.0, 1.5);
-        let has_text = text.iter().any(|&v| v > 0);
 
-        // One vote per substantial volume. The median resists an unusually hard book.
         // Older summaries include rapid rereads in their denominator. The modest uplift
         // compensates for those turns only in the prior, never in measured pace.
         let mut rates = Vec::new();
@@ -245,24 +305,19 @@ impl Progress {
             let turns = book.pages as f64;
             let rate = book.reading_seconds / turns;
             if rate.is_finite() && rate > 3.0 {
-                let scale = if has_text {
+                let scale = if mean_chars > 0.0 {
                     adjust(page_load(book.characters as f64 / turns))
                 } else {
                     1.0
                 };
-                rates.push(rate * scale * 1.2);
+                let adjusted = rate * scale * 1.2;
+                if adjusted.is_finite() {
+                    rates.push(adjusted);
+                }
             }
         }
-        rates.sort_unstable_by(f64::total_cmp);
         let count = rates.len();
-        let prior = if count > 0 {
-            rates[(count - 1) / 2] * 0.5 + rates[count / 2] * 0.5
-        } else {
-            0.0
-        };
-        // Ten pages of evidence per previous volume, up to sixty. The current
-        // volume progressively outweighs the library as its real sample grows.
-        let weight = count.min(6) as f64 * 10.0;
+        let (prior, weight) = history_pace(&mut rates);
 
         let turns = self.pace.pages.max(0);
         let mut timed = 0;
@@ -291,7 +346,7 @@ impl Progress {
         let seconds_per_page = match local {
             Some(elapsed) if sustained >= 3 && index > 0 => {
                 let start = index.saturating_sub(sustained as usize);
-                let scale = adjust(average_load(&text[start..index]));
+                let scale = adjust(average_load(text, start..index, mean_chars));
                 // Bound time not attributed to a completed turn (e.g. an open page).
                 // A partial histogram cannot account for older time, so keep it all.
                 // Even the slowest recorded pages always contribute in full.
@@ -530,7 +585,7 @@ mod tests {
             "pageCharacters":[100,100,100,100,100,900]});
         assert_eq!(seconds(&run(input.clone())), 80.0);
         input["pageCharacters"] = json!([100, 100, 100, 160, 100, 0]);
-        assert_eq!(seconds(&run(input.clone())), 100.0);
+        assert!((seconds(&run(input.clone())) - 40.0 * (212.0 + 116.0) / 116.0).abs() < 1e-8);
         input["pageCharacters"] = json!([100, 100, 100, 999999, 999999, 0]);
         assert_eq!(seconds(&run(input.clone())), 120.0);
         input["pageCharacters"] = json!([100, 100, 100, 0, 0, 0]);
@@ -591,6 +646,92 @@ mod tests {
         }));
         assert_eq!(result["secondsPerPage"], "40");
         assert!((seconds(&result) - 1600.0 / 30.0 * 10.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn personal_history_limits_outliers_and_the_weight_of_a_large_library() {
+        assert_eq!(history_pace(&mut []), (0.0, 0.0));
+        assert_eq!(history_pace(&mut [24.0]), (24.0, 10.0));
+        assert_eq!(history_pace(&mut [60.0, 40.0]), (50.0, 10.0));
+        // Clamp to [24, 72] around 48. A median alone would predict 48, a mean 64.
+        assert_eq!(history_pace(&mut [36.0, 48.0, 108.0]), (52.0, 60.0));
+        assert_eq!(history_pace(&mut [1e9, 36.0, 48.0]), (52.0, 60.0));
+        assert_eq!(history_pace(&mut [1.0, 48.0, 60.0]), (44.0, 60.0));
+        assert_eq!(history_pace(&mut [50.0; 100]), (50.0, 100.0));
+    }
+
+    #[test]
+    fn history_and_current_volume_use_distinct_weights_without_changing_measured_pace() {
+        let mut input = json!({
+            "position":21, "pageCount":31, "pages":20, "readingSeconds":800.0,
+            "pageCharacters":vec![100;31],
+            "priorBooks":[
+                {"pages":100,"characters":10000,"readingSeconds":3000.0},
+                {"pages":100,"characters":10000,"readingSeconds":4000.0},
+                {"pages":100,"characters":10000,"readingSeconds":9000.0}
+            ]
+        });
+        let result = run(input.clone());
+        assert_eq!(result["secondsPerPage"], "40");
+        assert_eq!(result["historyBooks"], 3);
+        assert_eq!(seconds(&result), 490.0);
+        input["priorBooks"].as_array_mut().unwrap().reverse();
+        assert_eq!(result, run(input));
+    }
+
+    #[test]
+    fn blank_pages_and_credits_have_bounded_effect_on_mixed_chapters() {
+        let mut input = json!({"position":4,"pageCount":7,"pages":3,"readingSeconds":120.0,
+            "pageCharacters":[100,100,100,0,100,300,0]});
+        // Reading loads of 5, 116 and 270 versus a mean of 116 so far.
+        let value = seconds(&run(input.clone()));
+        assert!((value - 40.0 * 391.0 / 116.0).abs() < 1e-8);
+        input["pageCharacters"][5] = json!(i64::MAX);
+        assert_eq!(seconds(&run(input.clone())), value);
+        input["pageCharacters"][3] = json!(20);
+        assert!(seconds(&run(input)) > value);
+    }
+
+    #[test]
+    fn text_buckets_are_smooth_and_bounded_for_story_pages() {
+        assert_eq!(page_load(-1.0), page_load(0.0));
+        assert!(page_load(0.0) < page_load(1.0));
+        assert_eq!(page_load(20.0), 44.0);
+        assert_eq!(page_load(64.0), 20.0 + (48.0 + 96.0) / 2.0);
+        for chars in 1..400 {
+            let step = page_load(chars as f64 + 1.0) - page_load(chars as f64);
+            assert!((0.0..=8.0).contains(&step));
+        }
+        assert_eq!(page_load(300.0), page_load(i64::MAX as f64));
+    }
+
+    #[test]
+    fn only_extreme_outliers_at_the_book_edges_look_like_credits() {
+        let mut pages = vec![60; 100];
+        for i in [4, 5, 94, 95] {
+            pages[i] = 600;
+        }
+        for i in [4, 95] {
+            assert_eq!(average_load(&pages, i..i + 1, 80.0), 20.0);
+            assert_eq!(average_load(&pages, i..i + 1, 160.0), 270.0);
+        }
+        for i in [5, 94] {
+            assert_eq!(average_load(&pages, i..i + 1, 80.0), 270.0);
+        }
+        pages[0] = 200;
+        assert_eq!(average_load(&pages, 0..1, 30.0), 212.0);
+        pages[0] = 360;
+        assert_eq!(average_load(&pages, 0..1, 60.0), 145.0);
+    }
+
+    #[test]
+    fn entirely_missing_ocr_keeps_the_unscaled_history_estimate() {
+        let result = run(json!({
+            "position":1,"pageCount":11,"pages":0,"pageCharacters":vec![0;11],
+            "priorBooks":[{"pages":100,"characters":10000,"readingSeconds":5000.0}]
+        }));
+        assert_eq!(seconds(&result), 600.0);
+        assert!(result["secondsPerPage"].is_null());
     }
 
     #[test]
