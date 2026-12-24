@@ -300,7 +300,16 @@ impl Progress {
                 } else {
                     elapsed
                 };
-                Some((seconds * scale + prior * weight) / (sustained as f64 + weight))
+                let observed = seconds * scale;
+                // One or two books have no robust median. Don't let an abandoned
+                // session in another volume overwhelm this volume's evidence.
+                let prior = if count < 3 {
+                    let rate = observed / sustained as f64;
+                    prior.clamp(rate * 0.5, rate * 2.0)
+                } else {
+                    prior
+                };
+                Some((observed + prior * weight) / (sustained as f64 + weight))
             }
             _ if count > 0 => Some(prior),
             _ => None,
@@ -571,6 +580,17 @@ mod tests {
         let result = run(input);
         assert_eq!(seconds(&result), (490.0 + 1000.0 + 150.0) / 50.0 * 178.0);
         assert_eq!(result["secondsPerPage"], (20000.0_f64 / 43.0).to_string());
+    }
+
+    #[test]
+    fn one_extreme_prior_cannot_dominate_observed_reading() {
+        let result = run(json!({
+            "position":21, "pageCount":31, "pages":20, "readingSeconds":800.0,
+            "pageCharacters":vec![100;31],
+            "priorBooks":[{"pages":30, "characters":3000, "readingSeconds":30000.0}]
+        }));
+        assert_eq!(result["secondsPerPage"], "40");
+        assert!((seconds(&result) - 1600.0 / 30.0 * 10.0).abs() < 1e-8);
     }
 
     #[test]
