@@ -14,7 +14,11 @@ pub(crate) fn handle(operation: &str, input: Value) -> Result<Value, String> {
         }
         "manga.pace" => {
             let input: Pace = decode(input)?;
-            Ok(pace_response(input.estimated_seconds()))
+            Ok(pace_response(input.average_seconds()))
+        }
+        "manga.progress" => {
+            let input: Progress = decode(input)?;
+            Ok(input.summary())
         }
         "manga.remaining-seconds" => {
             let input: RemainingTime = decode(input)?;
@@ -119,59 +123,48 @@ impl TextSizes {
 struct Pace {
     pages: i64,
     reading_seconds: Option<f64>,
-    // Preserve the supplied order of the Android histogram's floating-point sum. The sorted
-    // order is used only for dropping page observations from the two ends of the distribution.
-    #[serde(default)]
-    samples: Vec<(i64, i64)>,
 }
 
 impl Pace {
-    fn estimated_seconds(self) -> Option<f64> {
-        let reading_seconds = self
-            .reading_seconds
-            .filter(|seconds| *seconds > 0.0 && seconds.is_finite())?;
-        if self.pages <= 0 {
+    fn average_seconds(&self) -> Option<f64> {
+        let seconds = self.reading_seconds?;
+        if self.pages <= 0 || seconds <= 0.0 || !seconds.is_finite() {
             return None;
         }
-        let average = reading_seconds / self.pages as f64;
-        let fallback = (average > 0.0 && (3600.0 / average).is_finite()).then_some(average);
-        self.trimmed_seconds(reading_seconds).or(fallback)
+        let average = seconds / self.pages as f64;
+        (average > 0.0 && (3600.0 / average).is_finite()).then_some(average)
     }
+}
 
-    fn trimmed_seconds(mut self, reading_seconds: f64) -> Option<f64> {
-        self.samples
-            .retain(|&(seconds, count)| seconds > 0 && count > 0);
-        let mut timed_pages = 0;
-        let mut timed_seconds = 0.0;
-        for &(seconds, count) in &self.samples {
-            if count > self.pages - timed_pages {
-                return None;
-            }
-            timed_pages += count;
-            timed_seconds += seconds as f64 * count as f64;
-        }
-        if timed_pages < 10
-            || timed_pages < self.pages - self.pages / 10
-            || !(0.9..=1.1).contains(&(timed_seconds / reading_seconds))
-        {
-            return None;
-        }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Progress {
+    #[serde(flatten)]
+    pace: Pace,
+    // One-based last visible page, including a second page in a spread.
+    position: i64,
+    page_count: i64,
+}
 
-        self.samples.sort_unstable_by_key(|&(seconds, _)| seconds);
-        let trim = timed_pages / 10;
-        let end = timed_pages - trim;
-        let mut seen = 0;
-        let mut kept_seconds = 0.0;
-        for (seconds, occurrences) in self.samples {
-            let next = seen + occurrences;
-            let kept = (next.min(end) - seen.max(trim)).max(0);
-            kept_seconds += seconds as f64 * kept as f64;
-            if next >= end {
-                break;
-            }
-            seen = next;
-        }
-        Some(kept_seconds / (timed_pages - 2 * trim) as f64)
+impl Progress {
+    fn summary(mut self) -> Value {
+        let total = self.page_count.max(0);
+        let position = self.position.clamp(0, total);
+        // Forward turns can include rereads. Conversely, jumping ahead does not
+        // mean the skipped pages were read. Neither should inflate progress.
+        self.pace.pages = self.pace.pages.clamp(0, position);
+        let remaining_pages = total - position;
+        let seconds_per_page = self.pace.average_seconds();
+        let time = RemainingTime {
+            remaining_pages,
+            seconds_per_page,
+        };
+        json!({
+            "pages": self.pace.pages,
+            "remainingPages": remaining_pages,
+            "secondsPerPage": pace_response(seconds_per_page),
+            "remainingSeconds": pace_response(time.seconds()),
+        })
     }
 }
 
@@ -252,63 +245,93 @@ mod tests {
         }
     }
 
-    fn pace(pages: i64, reading_seconds: f64, samples: &[(i64, i64)]) -> Option<f64> {
-        Pace {
-            pages,
-            reading_seconds: Some(reading_seconds),
-            samples: samples.to_vec(),
+    #[test]
+    fn skewed_manga_history_counts_all_active_time() {
+        let old_sheet = json!({"pages": 50, "readingSeconds": 1734.0,
+            "samples": [[1,5], [21,24], [22,16], [150,3], [210,1], [213,1]]});
+        assert_eq!(handle("manga.pace", old_sheet).unwrap(), json!("34.68"));
+    }
+
+    #[test]
+    fn progress_and_finish_time_use_the_same_unrounded_rate() {
+        let summary = handle(
+            "manga.progress",
+            json!({
+                "pages": 50, "readingSeconds": 1734.0, "position": 43, "pageCount": 221,
+                "samples": [[1,5], [21,24], [22,16], [150,3], [210,1], [213,1]]
+            }),
+        )
+        .unwrap();
+        let seconds = 1734.0 / 43.0;
+        assert_eq!(
+            summary,
+            json!({
+                "pages": 43, "remainingPages": 178,
+                "secondsPerPage": seconds.to_string(),
+                "remainingSeconds": (178.0 * seconds).to_string()
+            })
+        );
+        assert_eq!(format!("{:.1}", 3600.0 / seconds), "89.3");
+    }
+
+    #[test]
+    fn neither_extra_turns_nor_jumps_buy_progress() {
+        for turns in [0, 1, 43, 50, 221, i64::MAX] {
+            for position in [-1, 0, 1, 43, 221, i64::MAX] {
+                let result = handle(
+                    "manga.progress",
+                    json!({
+                        "pages": turns, "readingSeconds": 1734.5,
+                        "position": position, "pageCount": 221
+                    }),
+                )
+                .unwrap();
+                let current = position.clamp(0, 221);
+                let counted = current.min(turns);
+                assert_eq!(result["pages"], counted);
+                assert_eq!(result["remainingPages"], 221 - current);
+                assert_eq!(
+                    result["secondsPerPage"],
+                    pace_response((counted > 0).then(|| 1734.5 / counted as f64))
+                );
+                if current == 221 {
+                    assert_eq!(result["remainingSeconds"], "0");
+                } else if counted == 0 {
+                    assert!(result["remainingSeconds"].is_null());
+                }
+            }
         }
-        .estimated_seconds()
     }
 
     #[test]
-    fn pace_trims_samples_rather_than_distinct_buckets() {
-        let samples = [
-            (1000, 1),
-            (40, 14),
-            (1, 1),
-            (10, 3),
-            (100, 1),
-            (-1, 100),
-            (900, 0),
-        ];
-        assert_eq!(pace(20, 1691.0, &samples), Some(36.25));
-        assert_eq!(pace(25, 1691.0, &samples), Some(67.64));
-        assert_eq!(pace(10, 1691.0, &samples), Some(169.1));
-    }
-
-    #[test]
-    fn coverage_thresholds_match_android_inclusive_and_rounded_bounds() {
+    fn invalid_pace_does_not_produce_an_estimate() {
+        for seconds in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::from_bits(1)),
+        ] {
+            assert_eq!(
+                Pace {
+                    pages: 10,
+                    reading_seconds: seconds
+                }
+                .average_seconds(),
+                None
+            );
+        }
+        let empty = handle(
+            "manga.progress",
+            json!({
+                "pages": -1, "readingSeconds": null, "position": -1, "pageCount": 0
+            }),
+        )
+        .unwrap();
         assert_eq!(
-            pace(10, 1000.0, &[(1, 1), (99, 1), (100, 8)]),
-            Some(799.0 / 8.0)
-        );
-        assert_eq!(pace(10, 1000.0, &[(1, 1), (100, 8), (299, 1)]), Some(100.0));
-        let samples = [(1, 1), (30, 16), (119, 1)];
-        assert_eq!(pace(20, 600.0, &samples), Some(30.0));
-        assert_eq!(pace(21, 600.0, &samples), Some(600.0 / 21.0));
-        assert_eq!(pace(20, 700.0, &samples), Some(35.0));
-        assert_eq!(pace(20, 500.0, &samples), Some(25.0));
-        assert_eq!(
-            pace(9, 300.0, &[(1, 1), (30, 7), (89, 1)]),
-            Some(300.0 / 9.0)
-        );
-    }
-
-    #[test]
-    fn older_and_invalid_histories_keep_android_fallbacks() {
-        assert_eq!(
-            pace(150, 6164.0, &[(15, 75), (16, 75)]),
-            Some(6164.0 / 150.0)
-        );
-        assert_eq!(pace(150, 6164.0, &[]), Some(6164.0 / 150.0));
-        assert_eq!(pace(0, 60.0, &[]), None);
-        assert_eq!(pace(10, 0.0, &[(10, 10)]), None);
-        assert_eq!(pace(10, f64::NAN, &[(10, 10)]), None);
-        assert_eq!(pace(2, f64::from_bits(1), &[]), None);
-        assert_eq!(
-            pace(i64::MAX, i64::MAX as f64, &[(1, i64::MAX), (2, i64::MAX)]),
-            Some(1.0)
+            empty,
+            json!({"pages":0, "remainingPages":0, "secondsPerPage":null, "remainingSeconds":"0"})
         );
     }
 
@@ -352,7 +375,7 @@ mod tests {
             [[1000, 1], [40, 14], [1, 1], [10, 3], [100, 1]]})
             )
             .unwrap(),
-            json!("36.25")
+            json!("84.55")
         );
     }
 }
