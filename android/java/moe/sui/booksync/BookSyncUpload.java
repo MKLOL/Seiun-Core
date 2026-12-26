@@ -83,7 +83,7 @@ public final class BookSyncUpload {
                 sha.update(buffer, 0, count);
                 append(target, buffer, sent, count);
                 sent += count;
-                progress.accept(sent);
+                if (sent < size) progress.accept(sent);
             }
             checkCancelled();
             if (source.read() != -1) throw new IOException("File exceeds its reported size.");
@@ -91,6 +91,10 @@ public final class BookSyncUpload {
 
             // Sec replaces an existing file on completion. Check again after the long transfer.
             checkTarget(checkAvailable);
+            // Clients enter the non-cancellable publication phase at 100%.
+            // A document provider can still block on EOF after the last chunk.
+            progress.accept(sent);
+            checkCancelled();
             JSONObject result = post(target + "/complete", new JSONObject().put("sha256", hash));
             if (!path.equals(result.getString("path")) || size != result.getLong("size")
                     || !hash.equals(result.getString("sha256")))
