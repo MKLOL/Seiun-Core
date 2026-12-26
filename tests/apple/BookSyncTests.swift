@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import CryptoKit
+import Foundation
+import XCTest
+import SuiStudy
+
+/// Exercise the public transport surface with no network, no personal library and no Rust linker.
+private actor MemoryBookSync: HttpSyncKvTransport {
+    var objects: [String: Data] = [:]
+    var writes: [String] = []
+    var downloads: [String] = []
+    var reads: [String] = []
+
+    private func meta(_ key: String, _ data: Data) -> HttpSyncKvKeyMeta {
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return .init(key: key, lastModified: "stamp", etag: "sha256:" + digest, size: data.count)
+    }
+    func put(key: String, contentType: String, body: Data) -> HttpSyncKvWriteResponse {
+        writes.append(key)
+        objects[key] = body
+        return meta(key, body)
+    }
+    func putFile(key: String, contentType: String, fileURL: URL) throws -> HttpSyncKvWriteResponse {
+        put(key: key, contentType: contentType, body: try Data(contentsOf: fileURL))
+    }
+    func get(key: String) -> HttpSyncKvFetched? {
+        reads.append(key)
+        guard let body = objects[key] else { return nil }
+        return .init(body: body, contentType: "application/json", lastModified: "stamp", etag: meta(key, body).etag!)
+    }
+    func downloadToFile(key: String, targetURL: URL) throws -> HttpSyncKvFileFetched? {
+        downloads.append(key)
+        guard let body = objects[key] else { return nil }
+        try body.write(to: targetURL)
+        return .init(contentType: "application/octet-stream", lastModified: "stamp", etag: meta(key, body).etag!)
+    }
+    func list(prefix: String?, since: String?, cursor: String?, limit: Int?) -> HttpSyncKvList {
+        .init(keys: objects.filter { $0.key.hasPrefix(prefix ?? "") }.map { meta($0.key, $0.value) })
+    }
+    func delete(key: String) { objects.removeValue(forKey: key) }
+}
+
+private final class BookSyncProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        var headers = ["ETag": "etag", "Last-Modified": "stamp", "Content-Type": "application/json"]
+        var status = 200
+        switch url.lastPathComponent {
+        case "absent": status = 404
+        case "denied": status = 403
+        case "oversized": headers["Content-Length"] = "100"
+        default: break
+        }
+        if request.value(forHTTPHeaderField: "Authorization") != "Bearer fixture" { status = 401 }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        for chunk in ["abcd", "efgh"] { client?.urlProtocol(self, didLoad: Data(chunk.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+final class BookSyncTests: XCTestCase {
+    private func directory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    func testAuthenticatedBoundedReadsPreserveMissingStatusAndHeaders() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BookSyncProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let transport = HttpSyncKvClient(baseURL: "https://sync.invalid", bearerToken: "fixture", core: { action, options in
+            if action == "sync.error-message" { return "Denied" }
+            XCTAssertEqual(action, "sync.request")
+            XCTAssertEqual(options["action"] as? String, "get")
+            let url = (options["baseUrl"] as! String) + "/" + (options["key"] as! String)
+            return ["url": url, "method": "GET", "headers": ["Authorization": "Bearer " + (options["bearerToken"] as! String)]]
+        }, session: session)
+        let exact = try await transport.getBounded(key: "chunks", maxBytes: 8)
+        XCTAssertEqual(exact?.body, Data("abcdefgh".utf8))
+        XCTAssertEqual(exact?.etag, "etag")
+        XCTAssertEqual(exact?.lastModified, "stamp")
+        let missing = try await transport.getBounded(key: "absent", maxBytes: 8)
+        XCTAssertNil(missing)
+        for (key, limit) in [("chunks", 7), ("oversized", 8)] {
+            do {
+                _ = try await transport.getBounded(key: key, maxBytes: limit)
+                XCTFail("Accepted oversized response")
+            } catch let error as HttpSyncError {
+                XCTAssertTrue(error.message.contains("size limit"))
+            }
+        }
+        do {
+            _ = try await transport.get(key: "denied")
+            XCTFail("Accepted denied response")
+        } catch let error as HttpSyncError {
+            XCTAssertEqual(error.statusCode, 403)
+            XCTAssertEqual(error.message, "Denied")
+        }
+    }
+
+    func testSplitMangaPublishesLastResumesAtWholePartAndChecksDigest() async throws {
+        let store = MemoryBookSync(), dir = try directory()
+        let source = dir.appendingPathComponent("source.zip")
+        let content = Data((0..<37).map(UInt8.init))
+        try content.write(to: source)
+        let standard = HttpSyncPayloadKeys(syncId: "book", manga: true)
+        let split = HttpSyncPayloadKeys(syncId: "book", manga: true, split: true)
+        let archive = BookSyncArchive<String>(parts: .init(threshold: 16, partBytes: 16))
+        let digest = try BookSyncArchive<String>.sha256OfFile(source)
+        let manifest = BookSyncManifest(sha256: digest, sizeBytes: Int64(content.count), originalName: "book",
+                                        format: "mokuro", contentSha256: digest)
+        try await archive.upload(source, syncId: "book", standard: standard, split: split,
+                                 existing: nil, manifest: manifest, transport: store)
+        let prefix = HttpSyncBookParts.prefix("book", digest: digest)
+        let writes = await store.writes
+        XCTAssertEqual(writes, [prefix + "0.part", prefix + "1.part", prefix + "2.part", "books/book/payload.parts.v1"])
+        let cache = dir.appendingPathComponent("payload.zip")
+        try content.prefix(19).write(to: cache.appendingPathExtension("assembling"))
+        let received = try await archive.downloadVerified(transport: store, syncId: "book", keys: split, manifest: manifest, directory: dir)
+        XCTAssertEqual(try Data(contentsOf: received), content)
+        _ = try await archive.downloadVerified(transport: store, syncId: "book", keys: split, manifest: manifest, directory: dir)
+        let downloads = await store.downloads
+        XCTAssertEqual(downloads, [prefix + "1.part", prefix + "2.part"])
+        try FileManager.default.removeItem(at: received)
+        _ = await store.put(key: prefix + "2.part", contentType: "application/octet-stream", body: Data(repeating: 0, count: 5))
+        do {
+            _ = try await archive.downloadVerified(transport: store, syncId: "book", keys: split, manifest: manifest, directory: dir)
+            XCTFail("Corrupt part passed archive verification")
+        } catch is HttpSyncError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    @MainActor func testStatisticsMergeRereadsLocalRowsAndHonorsMatchingETag() async throws {
+        let store = MemoryBookSync(), key = BookSyncStatistics.legacyKey("book", manga: true)
+        _ = await store.put(key: key, contentType: "application/json", body: Data("[2]".utf8))
+        var state: [String: BookSyncStatistics.Stamp] = [:], rows = [1], loads = 0
+        func exchange() async throws -> Bool {
+            let page = await store.list(prefix: nil, since: nil, cursor: nil, limit: nil)
+            return try await BookSyncStatistics.exchangeRows(
+                stillExists: { true }, loadState: { state }, saveState: { state = $0 },
+                key: key, transport: store, listing: [key: page.keys[0]], uploadLocal: true, stillCurrent: { true },
+                load: { loads += 1; if loads == 2 { rows.append(3) }; return rows },
+                save: { rows = $0 }, merge: { $0 }, mergeConflicts: { local, remote, _ in (local + remote).sorted() },
+                encode: { try JSONEncoder().encode($0) }, decode: { try JSONDecoder().decode([Int].self, from: $0) })
+        }
+        let changed = try await exchange()
+        XCTAssertTrue(changed)
+        XCTAssertEqual(rows, [1, 2, 3])
+        let unchanged = try await exchange()
+        XCTAssertFalse(unchanged)
+        let reads = await store.reads
+        XCTAssertEqual(reads, [key])
+    }
+
+    func testStatisticsKeysAndAccountBoundaries() throws {
+        let key = BookSyncStatistics.shardKey(device: "phone", month: "2026-11")
+        XCTAssertEqual(BookSyncStatistics.parse(key)?.device, "phone")
+        XCTAssertNil(BookSyncStatistics.parse("sync/maps/stats/../2026-11.json"))
+        XCTAssertNil(BookSyncStatistics.parse("sync/maps/stats/phone/2026-13.json"))
+        let remote = [key: HttpSyncKvKeyMeta(key: key, lastModified: "stamp", etag: "new")]
+        XCTAssertFalse(BookSyncStatistics.canPublish(key, listing: remote, readThisPass: [], applied: [key: "old"]))
+        XCTAssertTrue(BookSyncStatistics.canPublish(key, listing: remote, readThisPass: [], applied: [key: "new"]))
+        XCTAssertFalse(AnonymousStatsTransport.handled(429))
+        XCTAssertTrue(AnonymousStatsTransport.handled(403))
+        let invalid = HttpSyncConfig(baseURL: "https://sync.invalid/?bad", token: "fixture")
+        XCTAssertThrowsError(try PodcastAPI.request(config: invalid, suffix: "/access"))
+        let config = HttpSyncConfig(baseURL: "https://sync.invalid", token: "fixture")
+        let request = try PodcastAPI.request(config: config, suffix: "/access")
+        let checkpoint = HttpSyncDownloadRecord(request: request, destination: try directory().appendingPathComponent("file"))
+        XCTAssertTrue(checkpoint.belongs(to: config))
+        XCTAssertFalse(checkpoint.belongs(to: .init(baseURL: config.baseURL, token: "changed")))
+        XCTAssertFalse(checkpoint.description.contains("fixture"))
+    }
+}

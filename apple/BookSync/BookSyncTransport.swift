@@ -1,0 +1,241 @@
+// Copyright © 2026 Manhhao.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import CryptoKit
+
+/// Sendable snapshot of the bits a transport needs, so the reconciler/manager can build a
+/// `HttpSyncKvClient` without touching the `@MainActor` store off the main thread.
+public nonisolated struct HttpSyncConfig: Sendable, Equatable {
+    public let baseURL: String
+    public let token: String
+    /// Distinguishes an old A operation from a new A after switching A → B → A.
+    public let generation: UInt64
+    public init(baseURL: String, token: String, generation: UInt64 = 0) {
+        self.baseURL = baseURL; self.token = token; self.generation = generation
+    }
+    public var isConfigured: Bool { !baseURL.isEmpty && !token.isEmpty && Self.isSecureBaseURL(baseURL) }
+    /// Names the library in files on this device without storing its token.
+    public var account: String { SHA256.hash(data: Data((baseURL + "\n" + token).utf8)).map { String(format: "%02x", $0) }.joined() }
+
+    public static func normalizeBaseURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    /// Permit explicit self-hosted LAN endpoints; public endpoints still require TLS.
+    public static func isSecureBaseURL(_ raw: String) -> Bool {
+        let normalized = normalizeBaseURL(raw)
+        guard let components = URLComponents(string: normalized),
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else { return false }
+        if scheme == "https" { return true }
+        if scheme == "http" {
+            return isLocalHost(host)
+        }
+        return false
+    }
+
+    public static func isLocalHost(_ raw: String) -> Bool {
+        let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") { return true }
+        if host.contains(":"), host.hasPrefix("fc") || host.hasPrefix("fd") || host.hasPrefix("fe80:") { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { Int($0) }
+        guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else { return false }
+        return octets[0] == 10 || octets[0] == 127 ||
+            (octets[0] == 192 && octets[1] == 168) ||
+            (octets[0] == 172 && (16...31).contains(octets[1])) ||
+            (octets[0] == 169 && octets[1] == 254)
+    }
+}
+
+// MARK: - KV server wire records (content-blind store)
+
+/// Metadata for one key, as returned by the list endpoint and write responses.
+public nonisolated struct HttpSyncKvKeyMeta: Codable, Equatable, Sendable {
+    public let key: String
+    public let lastModified: String
+    public var etag: String?
+    public var size: Int?
+    public var contentType: String?
+
+    enum CodingKeys: String, CodingKey { case key, lastModified, etag, size, contentType }
+
+    /// Memberwise init so the transport can synthesize a write response from the multipart-complete
+    /// reply (which has a different JSON shape than this struct).
+    public init(key: String, lastModified: String, etag: String? = nil, size: Int? = nil, contentType: String? = nil) {
+        self.key = key
+        self.lastModified = lastModified
+        self.etag = etag
+        self.size = size
+        self.contentType = contentType
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        lastModified = try c.decodeIfPresent(String.self, forKey: .lastModified) ?? ""
+        etag = try c.decodeIfPresent(String.self, forKey: .etag)
+        size = try c.decodeIfPresent(Int.self, forKey: .size)
+        contentType = try c.decodeIfPresent(String.self, forKey: .contentType)
+    }
+}
+
+/// Response of `GET /v1/kv?prefix=&since=&cursor=&limit=`.
+public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
+    public var keys: [HttpSyncKvKeyMeta]
+    public var truncated: Bool?
+    public var nextCursor: String?
+
+    enum CodingKeys: String, CodingKey { case keys, truncated, nextCursor }
+
+    public init(keys: [HttpSyncKvKeyMeta], truncated: Bool? = false, nextCursor: String? = nil) {
+        self.keys = keys
+        self.truncated = truncated
+        self.nextCursor = nextCursor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keys = try c.decodeIfPresent([HttpSyncKvKeyMeta].self, forKey: .keys) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+    }
+}
+
+/// Response of a `PUT /v1/kv/{key}` (or multipart complete).
+public typealias HttpSyncKvWriteResponse = HttpSyncKvKeyMeta
+
+// MARK: - Fetched body + headers
+
+/// Body + server headers from a successful `GET /v1/kv/{key}`.
+public nonisolated struct HttpSyncKvFetched: Sendable {
+    public let body: Data
+    public let contentType: String
+    /// Server-provided `Last-Modified` (RFC 3339 UTC). Empty if the server omitted it.
+    public let lastModified: String
+    /// Server-provided `ETag` (`sha256:<hex>`). Empty if the server omitted it.
+    public let etag: String
+    public init(body: Data, contentType: String, lastModified: String, etag: String) {
+        self.body = body
+        self.contentType = contentType
+        self.lastModified = lastModified
+        self.etag = etag
+    }
+}
+
+/// Headers from a successful `GET /v1/kv/{key}` streamed directly to disk.
+public nonisolated struct HttpSyncKvFileFetched: Codable, Sendable {
+    public let contentType: String
+    public let lastModified: String
+    public let etag: String
+    public init(contentType: String, lastModified: String, etag: String) {
+        self.contentType = contentType
+        self.lastModified = lastModified
+        self.etag = etag
+    }
+}
+
+/// All sync transport failures funnel through this so callers can `try?`/`catch` one type.
+public nonisolated struct HttpSyncError: LocalizedError, Sendable {
+    public let message: String
+    /// When true, the reconciler advances its cursor PAST this item instead of retrying it on every
+    /// sync (e.g. the device can't fit this book). Prevents the "re-download the same GB payload
+    /// forever" loop on a storage-starved device.
+    public let skip: Bool
+    public let statusCode: Int?
+    public var errorDescription: String? { message }
+    public init(_ message: String, skip: Bool = false, statusCode: Int? = nil) { self.message = message; self.skip = skip; self.statusCode = statusCode }
+}
+
+public nonisolated struct HttpSyncTransferSample: Sendable, Equatable {
+    public let key: String
+    public let uploading: Bool
+    public let completed: Int64
+    public let total: Int64
+    public init(key: String, uploading: Bool, completed: Int64, total: Int64) {
+        self.key = key
+        self.uploading = uploading
+        self.completed = completed
+        self.total = total
+    }
+}
+
+// MARK: - Transport protocol
+
+/// The blob-store operations the sync code needs. The archive, statistics and other lanes share this
+/// protocol so callers can track writes or substitute in-memory storage.
+public nonisolated protocol HttpSyncKvTransport: Sendable {
+    /// Upsert opaque `body` at `key` with the given `contentType`. Returns the server's stamp.
+    func put(key: String, contentType: String, body: Data) async throws -> HttpSyncKvWriteResponse
+
+    /// Uploads a file from disk; uses multipart automatically when the file exceeds the
+    /// multipart threshold so each request stays below the server's per-PUT body cap.
+    func putFile(key: String, contentType: String, fileURL: URL) async throws -> HttpSyncKvWriteResponse
+
+    /// Returns `nil` on `404` (key not present). All other non-2xx responses throw.
+    func get(key: String) async throws -> HttpSyncKvFetched?
+
+    /// Fetch a small sidecar with a limit enforced while bytes arrive, before allocation.
+    func getBounded(key: String, maxBytes: Int) async throws -> HttpSyncKvFetched?
+
+    /// Downloads `key` into `targetURL` without holding the whole body in memory. `nil` on 404.
+    func downloadToFile(key: String, targetURL: URL) async throws -> HttpSyncKvFileFetched?
+
+    /// Lists key metadata for one page (no values). Callers auto-paginate via `nextCursor`.
+    func list(prefix: String?, since: String?, cursor: String?, limit: Int?) async throws -> HttpSyncKvList
+
+    /// `204` and `404` both succeed silently — the post-condition is "this key is gone."
+    func delete(key: String) async throws
+}
+
+public nonisolated extension HttpSyncKvTransport {
+    /// In-memory test transports can use the ordinary GET; network transports override this.
+    func getBounded(key: String, maxBytes: Int) async throws -> HttpSyncKvFetched? {
+        let fetched = try await get(key: key)
+        if let fetched, fetched.body.count > maxBytes { throw HttpSyncError("Sync response exceeds the size limit.") }
+        return fetched
+    }
+
+    /// Convenience: walk every page of a listing, applying `handle` to each key's metadata.
+    /// Mirrors Android's `do { list(...) } while (cursor != null && page.truncated)` loop.
+    func listAll(
+        prefix: String?,
+        since: String?,
+        limit: Int? = nil,
+        handle: (HttpSyncKvKeyMeta) -> Void
+    ) async throws {
+        var cursor: String? = nil
+        repeat {
+            let page = try await list(prefix: prefix, since: since, cursor: cursor, limit: limit)
+            for meta in page.keys { handle(meta) }
+            cursor = page.nextCursor
+            if page.truncated != true { break }
+        } while cursor != nil
+    }
+}
+
+
+/// Limit presentation work to ten updates a second, keeping starts, retries and completion.
+/// This runs before enqueuing UI tasks, so fast transports cannot flood the main actor.
+public nonisolated final class HttpSyncProgressThrottle: @unchecked Sendable {
+    public init() {}
+    private let lock = NSLock()
+    private var previous: HttpSyncTransferSample?
+    private var publishedAt: TimeInterval = 0
+    public func shouldPublish(_ sample: HttpSyncTransferSample, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let changedTransfer = previous?.key != sample.key || previous?.uploading != sample.uploading
+        let retry = sample.completed < (previous?.completed ?? 0)
+        let finished = sample.total > 0 && sample.completed >= sample.total
+        guard changedTransfer || retry || sample != previous && (finished || now - publishedAt >= 0.1) else { return false }
+        previous = sample; publishedAt = now
+        return true
+    }
+}
