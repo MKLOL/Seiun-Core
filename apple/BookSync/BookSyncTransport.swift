@@ -103,8 +103,9 @@ public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        keys = try c.decodeIfPresent([HttpSyncKvKeyMeta].self, forKey: .keys) ?? []
-        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
+        // A missing inventory or continuation flag cannot establish remote absence.
+        keys = try c.decode([HttpSyncKvKeyMeta].self, forKey: .keys)
+        truncated = try c.decode(Bool.self, forKey: .truncated)
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
     }
 

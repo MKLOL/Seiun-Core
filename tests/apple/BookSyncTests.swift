@@ -138,6 +138,16 @@ final class BookSyncTests: XCTestCase {
         }
     }
 
+    func testIncompleteListingIsNeverAnEmptyOrFinalPage() throws {
+        let decoder = JSONDecoder()
+        for json in ["{}", #"{"keys":[]}"#, #"{"truncated":false}"#,
+                     #"{"keys":null,"truncated":false}"#, #"{"keys":[],"truncated":null}"#] {
+            XCTAssertThrowsError(try decoder.decode(HttpSyncKvList.self, from: Data(json.utf8)), json)
+        }
+        let page = try decoder.decode(HttpSyncKvList.self, from: Data(#"{"keys":[],"truncated":false}"#.utf8))
+        XCTAssertEqual(page, HttpSyncKvList(keys: []))
+    }
+
     func testPaginationRejectsMissingBlankRepeatedAndCyclicCursors() async throws {
         let invalid: [[String?]] = [[nil], [""], [" "], ["a", "a"], ["a", "b", "a"]]
         for values in invalid {
