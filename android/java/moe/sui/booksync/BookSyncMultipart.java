@@ -5,7 +5,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -71,7 +70,7 @@ public final class BookSyncMultipart {
             try (OutputStream out = BookSyncClient.output(connection, "application/octet-stream", length)) {
                 BookSyncHttp.copy(new DigestInputStream(input, part), out, length, false, null,
                         progress == null ? null : copied -> progress.bytes(offset + copied));
-            } catch (EOFException truncated) { throw new SourceChanged(); }
+            } catch (BookSyncHttp.ShortInput truncated) { throw new SourceChanged(); }
             client.expect(connection, 200);
             JSONObject stored = BookSyncClient.json(BookSyncClient.body(connection, BookSyncClient.MAX_METADATA));
             String etag = "sha256:" + BookSyncClient.hex(part.digest());

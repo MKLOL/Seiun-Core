@@ -7,6 +7,7 @@ import org.json.JSONObject;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +40,7 @@ public final class BookSyncHttpTest {
         final String expected, body;
         final int status;
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
+        OutputStream sink = output;
         String etag;
         boolean closed;
 
@@ -63,7 +65,7 @@ public final class BookSyncHttpTest {
             check(status == 200);
             return stream(body);
         }
-        @Override public OutputStream getOutputStream() { return output; }
+        @Override public OutputStream getOutputStream() { return sink; }
         @Override public void connect() { throw new AssertionError(); }
         @Override public boolean usingProxy() { return false; }
         @Override public void disconnect() { closed = true; }
@@ -87,6 +89,44 @@ public final class BookSyncHttpTest {
         expect(BookSyncHttp.TooLarge.class, () -> BookSyncHttp.copy(stream("xx"), output, 1, true, null, null));
         expect(InterruptedIOException.class, () -> BookSyncHttp.copy(stream("x"), output, -1, true,
                 () -> { throw new InterruptedIOException(); }, null));
+    }
+
+    private enum Failure { SHORT_FILE, PUT_WRITE, PUT_CLOSE, PROGRESS }
+
+    private static void multipartFailures() throws Exception {
+        BookSyncClient client = BookSyncRecords.client("fixture-token", "fixture");
+        File source = File.createTempFile("booksync-", ".ppst");
+        try {
+            byte[] data = {1, 2};
+            Files.write(source.toPath(), data);
+            String hash = BookSyncClient.hex(BookSyncClient.digest().digest(data));
+            for (Failure failure : Failure.values()) {
+                new Response("kv-multipart/start", 200, new JSONObject()
+                        .put("key", "state").put("uploadId", "test-part")
+                        .put("partMaxBytes", 4).put("maxBodyBytes", 4).put("maxParts", 1).toString());
+                Response part = new Response("kv-multipart/test-part/1", 200, "{}");
+                part.sink = new FilterOutputStream(part.output) {
+                    @Override public void write(int b) throws IOException {
+                        if (failure == Failure.PUT_WRITE) throw new EOFException("PUT interrupted");
+                        super.write(b);
+                    }
+                    @Override public void close() throws IOException {
+                        if (failure == Failure.PUT_CLOSE) throw new EOFException("PUT close interrupted");
+                        super.close();
+                    }
+                };
+                Response abort = new Response("kv-multipart/test-part", 204, "");
+                boolean truncated = failure == Failure.SHORT_FILE;
+                expect(truncated ? BookSyncMultipart.SourceChanged.class : EOFException.class,
+                        () -> BookSyncMultipart.upload(client, "state", "application/octet-stream",
+                                source, truncated ? data.length + 1 : data.length, hash, 4, n -> {
+                                    if (failure == Failure.PROGRESS) throw new EOFException("Progress interrupted");
+                                }));
+                check(part.closed && abort.closed && "DELETE".equals(abort.getRequestMethod()));
+            }
+        } finally {
+            Files.deleteIfExists(source.toPath());
+        }
     }
 
     private static JSONObject row(String key) {
@@ -153,6 +193,7 @@ public final class BookSyncHttpTest {
             }
         });
         streams();
+        multipartFailures();
         records();
         check(responses.isEmpty());
         System.out.println("Book Sync transport and record tests passed.");

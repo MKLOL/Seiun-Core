@@ -20,6 +20,11 @@ public final class BookSyncHttp {
         public TooLarge() { super("Book Sync returned more data than allowed."); }
     }
 
+    // Only an early end of the input proves truncation. A network write can also throw EOFException.
+    static final class ShortInput extends EOFException {
+        private ShortInput() { super("Incomplete transfer"); }
+    }
+
     /** Open one already authorized URL. Never let HttpURLConnection replay a token on a redirect. */
     public static HttpURLConnection open(URL url, String method, Map<String, String> headers,
                                          int connectTimeoutMs, int readTimeoutMs) throws IOException {
@@ -80,7 +85,7 @@ public final class BookSyncHttp {
             int request = length < 0 ? buffer.length : (int) Math.min(buffer.length, length - copied);
             int count = in.read(buffer, 0, request);
             if (count < 0) {
-                if (length >= 0) throw new EOFException("Incomplete transfer");
+                if (length >= 0) throw new ShortInput();
                 return copied;
             }
             out.write(buffer, 0, count);
