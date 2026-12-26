@@ -205,6 +205,7 @@ impl RemainingTime {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PriorBook {
+    sync_id: Option<String>,
     pages: i64,
     characters: i64,
     reading_seconds: f64,
@@ -312,6 +313,7 @@ impl Progress {
         // Older summaries include rapid rereads in their denominator. The modest uplift
         // compensates for those turns only in the prior, never in measured pace.
         let mut rates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for book in &self.prior_books {
             if book.pages < 30 || book.characters <= 0 {
                 continue;
@@ -325,7 +327,14 @@ impl Progress {
                     1.0
                 };
                 let adjusted = rate * scale * 1.2;
-                if adjusted.is_finite() {
+                // An incomplete local copy must not claim the sync identity
+                // before an eligible copy is considered.
+                if adjusted.is_finite()
+                    && book
+                        .sync_id
+                        .as_deref()
+                        .is_none_or(|id| id.is_empty() || seen.insert(id))
+                {
                     rates.push(adjusted);
                 }
             }
@@ -763,6 +772,27 @@ mod tests {
         }));
         assert_eq!(result["secondsPerPage"], "40");
         assert!((seconds(&result) - 1600.0 / 30.0 * 10.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn only_eligible_copies_claim_a_sync_identity() {
+        let mut input = json!({
+            "position":1,"pageCount":11,"pages":0,"pageCharacters":vec![100;11],
+            "priorBooks":[
+                {"syncId":"a","pages":20,"characters":2000,"readingSeconds":1000.0},
+                {"syncId":"a","pages":200,"characters":20000,"readingSeconds":600.0},
+                {"syncId":"a","pages":40,"characters":4000,"readingSeconds":900.0},
+                {"syncId":"a","pages":40,"characters":4000,"readingSeconds":900.0},
+                {"syncId":"b","pages":40,"characters":4000,"readingSeconds":900.0},
+                {"pages":40,"characters":4000,"readingSeconds":900.0},
+                {"pages":40,"characters":4000,"readingSeconds":900.0}
+            ]
+        });
+        let result = run(input.clone());
+        assert_eq!(result["historyBooks"], 4);
+        assert_eq!(seconds(&result), 270.0);
+        input["priorBooks"].as_array_mut().unwrap().reverse();
+        assert_eq!(result, run(input));
     }
 
     #[test]
