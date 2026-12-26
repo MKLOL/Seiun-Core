@@ -107,6 +107,14 @@ public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
         keys = try c.decode([HttpSyncKvKeyMeta].self, forKey: .keys)
         truncated = try c.decode(Bool.self, forKey: .truncated)
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        // KV resumes after the final key. A different cursor silently skips part of
+        // the inventory. Check at the wire boundary, before any lane saves state.
+        guard truncated == true ? (nextCursor != nil && nextCursor == keys.last?.key) : nextCursor == nil else {
+            throw HttpSyncError("Invalid Book Sync listing cursor.")
+        }
+        guard keys.allSatisfy({ !$0.key.isEmpty && $0.etag?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
+            throw HttpSyncError("Incomplete Book Sync listing metadata.")
+        }
     }
 
     /// Use one empty set per listing. Keys must be unique even on the final page. Tag
@@ -168,7 +176,14 @@ public nonisolated struct HttpSyncError: LocalizedError, Sendable {
     public let skip: Bool
     public let statusCode: Int?
     public var errorDescription: String? { message }
-    public init(_ message: String, skip: Bool = false, statusCode: Int? = nil) { self.message = message; self.skip = skip; self.statusCode = statusCode }
+    /// A rejected local statistics document cannot block syncing unrelated books.
+    public let oversizedStatisticsWrite: Bool
+    public init(_ message: String, skip: Bool = false, statusCode: Int? = nil, oversizedStatisticsWrite: Bool = false) {
+        self.message = message
+        self.skip = skip
+        self.statusCode = statusCode
+        self.oversizedStatisticsWrite = oversizedStatisticsWrite
+    }
 }
 
 public nonisolated struct HttpSyncTransferSample: Sendable, Equatable {

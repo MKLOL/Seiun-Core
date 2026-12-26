@@ -148,6 +148,22 @@ final class BookSyncTests: XCTestCase {
         XCTAssertEqual(page, HttpSyncKvList(keys: []))
     }
 
+    func testWireListRejectsSkippedKeysAndMissingValidators() throws {
+        let row = #"{"key":"books/c","etag":"v1","lastModified":"stamp"}"#
+        let invalid = [
+            #"{"keys":[\#(row)],"truncated":true,"nextCursor":"books/x"}"#,
+            #"{"keys":[],"truncated":true,"nextCursor":"books/c"}"#,
+            #"{"keys":[\#(row)],"truncated":false,"nextCursor":"books/c"}"#,
+            #"{"keys":[{"key":"books/c","lastModified":"stamp"}],"truncated":false}"#,
+            #"{"keys":[{"key":"books/c","lastModified":"stamp","etag":" "}],"truncated":false}"#
+        ]
+        for json in invalid {
+            XCTAssertThrowsError(try JSONDecoder().decode(HttpSyncKvList.self, from: Data(json.utf8)), json)
+        }
+        let valid = #"{"keys":[\#(row)],"truncated":true,"nextCursor":"books/c"}"#
+        XCTAssertEqual(try JSONDecoder().decode(HttpSyncKvList.self, from: Data(valid.utf8)).nextCursor, "books/c")
+    }
+
     func testPaginationRejectsMissingBlankRepeatedAndCyclicCursors() async throws {
         let invalid: [[String?]] = [[nil], [""], [" "], ["a", "a"], ["a", "b", "a"]]
         for values in invalid {
@@ -328,6 +344,7 @@ final class BookSyncTests: XCTestCase {
                 encode: { try JSONEncoder().encode($0) }, decode: { try JSONDecoder().decode([String].self, from: $0) })
             XCTFail("Uploaded an oversized merge")
         } catch let error as HttpSyncError {
+            XCTAssertTrue(error.oversizedStatisticsWrite)
             XCTAssertTrue(error.message.contains("size limit"))
         }
         XCTAssertTrue(rows == [local, remote])

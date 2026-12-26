@@ -70,7 +70,7 @@ public nonisolated enum BookSyncStatistics {
     public static func publish(_ key: String, body: Data, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvWriteResponse {
         // Two readable histories can merge into a document that peers cannot fetch.
         let limit = key.hasPrefix(prefix) ? try shardLimit(key) : rowsLimit
-        guard body.count <= limit else { throw HttpSyncError("Statistics exceed the size limit") }
+        guard body.count <= limit else { throw HttpSyncError("Statistics exceed the size limit", oversizedStatisticsWrite: true) }
         return try await transport.put(key: key, contentType: "application/json; charset=utf-8", body: body)
     }
 
