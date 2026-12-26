@@ -128,8 +128,19 @@ public nonisolated final class HttpSyncKvClient: HttpSyncKvTransport {
     // MARK: PUT
 
     @concurrent public func put(key: String, contentType: String, body: Data) async throws -> HttpSyncKvWriteResponse {
+        try await upload(key: key, contentType: contentType, body: body, condition: nil)
+    }
+
+    @concurrent public func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) async throws -> HttpSyncKvWriteResponse {
+        try await upload(key: key, contentType: contentType, body: body, condition: condition)
+    }
+
+    private func upload(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition?) async throws -> HttpSyncKvWriteResponse {
         var request = try makeRequest("put", ["key": key, "contentType": contentType])
-        request.httpBody = body
+        if let condition {
+            if let etag = condition.etag { request.setValue("\"\(etag)\"", forHTTPHeaderField: "If-Match") }
+            else { request.setValue("*", forHTTPHeaderField: "If-None-Match") }
+        }
         let (data, response) = try await perform(request, uploadBody: body)
         try ensureSuccess(response: response, data: data)
         return try decodeWriteResponse(data)

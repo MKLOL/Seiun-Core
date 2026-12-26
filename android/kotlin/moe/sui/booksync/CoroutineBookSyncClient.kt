@@ -151,6 +151,17 @@ interface HttpSyncKvTransport {
     suspend fun put(key: String, contentType: String, body: ByteArray): HttpSyncKvWriteResponse
 
     /**
+     * Replace only the version read by the caller, or create only if absent when [expectedEtag]
+     * is null. A lost race throws [HttpSyncException] with status 412. Never fall back to [put].
+     */
+    suspend fun putIfUnchanged(
+        key: String,
+        contentType: String,
+        body: ByteArray,
+        expectedEtag: String?,
+    ): HttpSyncKvWriteResponse = throw UnsupportedOperationException("Conditional Book Sync writes are unavailable.")
+
+    /**
      * Uploads [file] without requiring callers to materialize it as a [ByteArray].
      * The default keeps older fakes simple; production transports should stream.
      *
@@ -262,6 +273,29 @@ open class CoroutineBookSyncClient(
         key: String,
         contentType: String,
         body: ByteArray,
+    ): HttpSyncKvWriteResponse = putBytes(key, contentType, body, null)
+
+    override suspend fun putIfUnchanged(
+        key: String,
+        contentType: String,
+        body: ByteArray,
+        expectedEtag: String?,
+    ): HttpSyncKvWriteResponse {
+        val condition = if (expectedEtag == null) {
+            "If-None-Match" to "*"
+        } else {
+            val tag = expectedEtag.removeSurrounding("\"")
+            if (!BOOK_SYNC_ETAG.matches(tag)) throw HttpSyncException("Invalid Book Sync ETag for $key.")
+            "If-Match" to "\"$tag\""
+        }
+        return putBytes(key, contentType, body, condition)
+    }
+
+    private suspend fun putBytes(
+        key: String,
+        contentType: String,
+        body: ByteArray,
+        condition: Pair<String, String>?,
     ): HttpSyncKvWriteResponse = attempts {
         val connection = openConnection(makeRequest("put") {
             put("key", key)
@@ -269,6 +303,7 @@ open class CoroutineBookSyncClient(
         })
         connection.doOutput = true
         try {
+            condition?.let { (name, value) -> connection.setRequestProperty(name, value) }
             val context = currentCoroutineContext()
             connection.runCancellable {
                 connection.outputStream.use { it.write(body) }
@@ -858,6 +893,7 @@ open class CoroutineBookSyncClient(
 
 }
 
+private val BOOK_SYNC_ETAG = Regex("sha256:[0-9a-f]{64}")
 private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 private const val RATE_LIMIT_RETRIES = 5
 private const val DEFAULT_STREAM_BUFFER_SIZE = 64 * 1024

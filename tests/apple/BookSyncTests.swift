@@ -24,6 +24,10 @@ private actor MemoryBookSync: HttpSyncKvTransport {
         objects[key] = body
         return meta(key, body)
     }
+    func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) throws -> HttpSyncKvWriteResponse {
+        guard condition.etag == objects[key].flatMap({ meta(key, $0).etag }) else { throw HttpSyncError("Changed", statusCode: 412) }
+        return put(key: key, contentType: contentType, body: body)
+    }
     func putFile(key: String, contentType: String, fileURL: URL) throws -> HttpSyncKvWriteResponse {
         put(key: key, contentType: contentType, body: try Data(contentsOf: fileURL))
     }
@@ -47,12 +51,23 @@ private actor MemoryBookSync: HttpSyncKvTransport {
 }
 
 private final class BookSyncProtocol: URLProtocol, @unchecked Sendable {
+    static let etag = "sha256:" + String(repeating: "a", count: 64)
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!
         var headers = ["ETag": "etag", "Last-Modified": "stamp", "Content-Type": "application/json"]
         var status = 200
+        var chunks = ["abcd", "efgh"]
+        if request.httpMethod == "PUT" {
+            let create = url.lastPathComponent == "2026-11-01.ndjson.gz"
+            let replace = url.lastPathComponent == "2026-10.ndjson.gz"
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), create ? "*" : nil)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), replace ? "\"\(Self.etag)\"" : nil)
+            if create || replace { XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/gzip") }
+            if replace { status = 412 }
+            chunks = [#"{"key":"saved","etag":"fresh"}"#]
+        }
         switch url.lastPathComponent {
         case "absent": status = 404
         case "denied": status = 403
@@ -62,7 +77,7 @@ private final class BookSyncProtocol: URLProtocol, @unchecked Sendable {
         if request.value(forHTTPHeaderField: "Authorization") != "Bearer fixture" { status = 401 }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        for chunk in ["abcd", "efgh"] { client?.urlProtocol(self, didLoad: Data(chunk.utf8)) }
+        for chunk in chunks { client?.urlProtocol(self, didLoad: Data(chunk.utf8)) }
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -109,6 +124,37 @@ final class BookSyncTests: XCTestCase {
             XCTAssertEqual(error.statusCode, 403)
             XCTAssertEqual(error.message, "Denied")
         }
+    }
+
+    func testUsageCreateAndReplaceSendOneConditionAndPreservePreconditionFailure() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BookSyncProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let transport = HttpSyncKvClient(baseURL: "https://sync.invalid", bearerToken: "fixture", core: { action, options in
+            if action == "sync.error-message" { return "Changed" }
+            XCTAssertEqual(options["action"] as? String, "put")
+            let url = (options["baseUrl"] as! String) + "/v1/kv/" + (options["key"] as! String)
+            return ["url": url, "method": "PUT", "headers": ["Authorization": "Bearer fixture", "Content-Type": options["contentType"] as! String]]
+        }, session: session)
+        let day = BookSyncStatistics.usageKey(device: "phone", period: "2026-11-01")
+        let month = BookSyncStatistics.usageKey(device: "phone", period: "2026-10")
+        let body = Data([1, 2, 3])
+        let created = try await BookSyncStatistics.publishUsage(day, body: body, condition: .absent, transport: transport)
+        XCTAssertEqual(created.etag, "fresh")
+        let etag = BookSyncProtocol.etag
+        for value in [etag, "\"\(etag)\""] {
+            do {
+                _ = try await BookSyncStatistics.publishUsage(month, body: body, condition: .matching(value), transport: transport)
+                XCTFail("Accepted a stale write")
+            } catch let error as HttpSyncError {
+                XCTAssertEqual(error.statusCode, 412)
+            }
+        }
+        for invalid in ["", "*", "W/\"\(etag)\"", "\(etag),\(etag)", "sha256:abc", "\(etag)\r\n"] {
+            XCTAssertThrowsError(try HttpSyncKvWriteCondition.matching(invalid))
+        }
+        _ = try await BookSyncStatistics.publish("books/fixture/statistics", body: body, transport: transport)
     }
 
     func testInvalidManifestNeverReplacesAnExistingArchiveOrUploadsParts() async throws {
@@ -309,7 +355,7 @@ final class BookSyncTests: XCTestCase {
             let store = MemoryBookSync()
             func publish(_ body: Data) async throws {
                 if key.hasPrefix(BookSyncStatistics.usagePrefix) {
-                    _ = try await BookSyncStatistics.publishUsage(key, body: body, transport: store)
+                    _ = try await BookSyncStatistics.publishUsage(key, body: body, condition: .absent, transport: store)
                 } else {
                     _ = try await BookSyncStatistics.publish(key, body: body, transport: store)
                 }

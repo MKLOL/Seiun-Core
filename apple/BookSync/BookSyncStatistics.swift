@@ -87,9 +87,9 @@ public nonisolated enum BookSyncStatistics {
         return fetched
     }
 
-    public static func publishUsage(_ key: String, body: Data, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvWriteResponse {
+    public static func publishUsage(_ key: String, body: Data, condition: HttpSyncKvWriteCondition, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvWriteResponse {
         guard body.count <= usageLimit else { throw HttpSyncError("Usage log exceeds the size limit") }
-        return try await transport.put(key: key, contentType: "application/gzip", body: body)
+        return try await transport.put(key: key, contentType: "application/gzip", body: body, condition: condition)
     }
 
     public struct Stamp: Codable, Sendable {

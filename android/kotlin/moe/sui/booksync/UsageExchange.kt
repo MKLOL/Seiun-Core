@@ -1,6 +1,8 @@
 package moe.sui.booksync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.time.ZoneId
@@ -183,35 +185,8 @@ open class UsageExchange(
             if (skipped(unit.key, null) || skipped(unit.key, onServer?.etag)) continue
             if (onServer != null && index.sentStamps[unit.key] == unit.stamp) continue
             try {
-                // The listing may predate a queued pass, and a local file may have been restored
-                // or shortened after we acknowledged the remote ETag. Merge the actual target
-                // before replacing it, including when the listing said it did not exist.
-                val current = transport.getBounded(unit.key, MAX_GZIP_BYTES)
-                var days = unit.days
-                if (current != null) {
-                    val parsed = checkNotNull(parseUsageKey(unit.key))
-                    val restored = decodeDays(current, parsed)
-                    restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
-                    if (restored.keys.any { date -> days.none { it.date == date } }) {
-                        // Merging a month can introduce whole files missing from this snapshot.
-                        days = ownDays().filter { YearMonth.from(it.date) == parsed.month }
-                        check(days.map { it.date }.containsAll(restored.keys))
-                    }
-                }
-                val (stamp, bytes) = snapshotDays(days)
-                if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at ${unit.key} exceeds $MAX_TEXT_BYTES bytes.")
-                val body = gzip(bytes)
-                if (body.size > MAX_GZIP_BYTES) throw HttpSyncException("Compressed usage at ${unit.key} exceeds $MAX_GZIP_BYTES bytes.")
-                val etag = if (current != null && current.body.contentEquals(body)) {
-                    current.etag
-                } else {
-                    val written = transport.put(unit.key, GZIP_CONTENT_TYPE, body)
-                    if (written.key != unit.key || written.size != body.size.toLong() || written.etag.isBlank() ||
-                        (written.etag.startsWith("sha256:") && written.etag != "sha256:${sha256(body)}")
-                    ) throw HttpSyncException("Book Sync could not verify usage at ${unit.key}.")
-                    pushed = true
-                    written.etag
-                }
+                val (stamp, etag, written) = publish(transport, unit)
+                if (written) pushed = true
                 index = index.copy(
                     published = index.published + (unit.key to etag),
                     sentStamps = index.sentStamps + (unit.key to stamp),
@@ -234,6 +209,50 @@ open class UsageExchange(
         if (pushed) lastPushAtMillis = now()
         saveIndex(index)
         return errors
+    }
+
+    private data class Publication(val stamp: String, val etag: String, val written: Boolean)
+
+    private suspend fun publish(transport: HttpSyncKvTransport, unit: OwnUpload): Publication {
+        val key = unit.key
+        val parsed = checkNotNull(parseUsageKey(key))
+        var days = unit.days
+        var attempts = 0
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            // A queued listing can predate a new key, and a local file can have been shortened.
+            // Merge the actual target and guard the write with the version of these exact bytes.
+            val current = transport.getBounded(key, MAX_GZIP_BYTES)
+            if (current != null) {
+                if (current.etag.isBlank()) throw HttpSyncException("Missing Book Sync ETag for $key.")
+                val restored = decodeDays(current, parsed)
+                restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
+                if (restored.keys.any { date -> days.none { it.date == date } }) {
+                    // A competing monthly snapshot may add entire days. Keep them across retries.
+                    days = ownDays().filter { YearMonth.from(it.date) == parsed.month }
+                    check(days.map { it.date }.containsAll(restored.keys))
+                }
+            }
+            val (stamp, bytes) = snapshotDays(days)
+            if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at $key exceeds $MAX_TEXT_BYTES bytes.")
+            val body = gzip(bytes)
+            if (body.size > MAX_GZIP_BYTES) throw HttpSyncException("Compressed usage at $key exceeds $MAX_GZIP_BYTES bytes.")
+            currentCoroutineContext().ensureActive()
+            if (current != null && current.body.contentEquals(body)) {
+                return Publication(stamp, current.etag, written = false)
+            }
+            attempts++
+            val written = try {
+                transport.putIfUnchanged(key, GZIP_CONTENT_TYPE, body, current?.etag)
+            } catch (error: HttpSyncException) {
+                if (error.httpCode != 412 || attempts >= MAX_WRITE_ATTEMPTS) throw error
+                continue
+            }
+            if (written.key != key || written.size != body.size.toLong() || written.etag.isBlank() ||
+                (written.etag.startsWith("sha256:") && written.etag != "sha256:${sha256(body)}")
+            ) throw HttpSyncException("Book Sync could not verify usage at $key.")
+            return Publication(stamp, written.etag, written = true)
+        }
     }
 
     /** Both individual keys and their aggregate can describe the same local file. */
@@ -324,6 +343,7 @@ open class UsageExchange(
         const val PUSH_INTERVAL_MS: Long = 2 * 60_000L
         private const val FIRST_RETRY_MS: Long = 30_000L
         private const val MAX_RETRY_MS: Long = 10 * 60_000L
+        private const val MAX_WRITE_ATTEMPTS = 3
         private const val MAX_GZIP_BYTES: Int = 16 * 1024 * 1024
         private const val MAX_TEXT_BYTES: Int = 64 * 1024 * 1024
         private const val GZIP_CONTENT_TYPE = "application/gzip"

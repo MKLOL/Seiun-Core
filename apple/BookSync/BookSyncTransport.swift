@@ -201,11 +201,32 @@ public nonisolated struct HttpSyncTransferSample: Sendable, Equatable {
 
 // MARK: - Transport protocol
 
+/// Create an absent key or replace exactly the version merged locally.
+public nonisolated struct HttpSyncKvWriteCondition: Equatable, Sendable {
+    public let etag: String?
+    public static let absent = Self(etag: nil)
+
+    public static func matching(_ etag: String) throws -> Self {
+        // GET normally returns the bare digest. Accept a single pair of HTTP quotes too.
+        let tag = etag.hasPrefix("\"") && etag.hasSuffix("\"") ? etag.dropFirst().dropLast() : etag[...]
+        let prefix = "sha256:"
+        let digest = tag.dropFirst(prefix.count).utf8
+        guard tag.hasPrefix(prefix), digest.count == 64,
+              digest.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw HttpSyncError("Missing or invalid Book Sync ETag.")
+        }
+        return Self(etag: String(tag))
+    }
+}
+
 /// The blob-store operations the sync code needs. The archive, statistics and other lanes share this
 /// protocol so callers can track writes or substitute in-memory storage.
 public nonisolated protocol HttpSyncKvTransport: Sendable {
     /// Upsert opaque `body` at `key` with the given `contentType`. Returns the server's stamp.
     func put(key: String, contentType: String, body: Data) async throws -> HttpSyncKvWriteResponse
+
+    /// Throws HTTP 412 if the supplied version no longer matches.
+    func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) async throws -> HttpSyncKvWriteResponse
 
     /// Uploads a file from disk; uses multipart automatically when the file exceeds the
     /// multipart threshold so each request stays below the server's per-PUT body cap.
@@ -232,6 +253,11 @@ public nonisolated protocol HttpSyncKvTransport: Sendable {
 }
 
 public nonisolated extension HttpSyncKvTransport {
+    /// Transports without conditional writes cannot safely publish merged histories.
+    func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) async throws -> HttpSyncKvWriteResponse {
+        throw HttpSyncError("This transport does not support conditional writes.")
+    }
+
     /// In-memory test transports can use the ordinary GET; network transports override this.
     func getBounded(key: String, maxBytes: Int) async throws -> HttpSyncKvFetched? {
         let fetched = try await get(key: key)
