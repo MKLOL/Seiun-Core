@@ -145,6 +145,8 @@ struct Progress {
     position: i64,
     page_count: i64,
     #[serde(default)]
+    spread_size: i64,
+    #[serde(default)]
     page_characters: Option<Vec<i64>>,
     #[serde(default)]
     samples: Vec<(i64, i64)>,
@@ -163,7 +165,11 @@ impl Progress {
         let remaining_pages = total - position;
         let seconds_per_page = self.pace.average_seconds();
         let time = RemainingTime {
-            remaining_pages,
+            // The header shows pages beyond the current view. The forecast counts
+            // pages we will turn past, which can differ for an unpaired last page.
+            remaining_pages: forecast
+                .as_ref()
+                .map_or(remaining_pages, |f| f.pages_to_read),
             seconds_per_page: forecast
                 .as_ref()
                 .map_or(seconds_per_page, |f| f.seconds_per_page),
@@ -205,6 +211,7 @@ struct PriorBook {
 }
 
 struct Forecast {
+    pages_to_read: i64,
     seconds_per_page: Option<f64>,
     quick_turns: i64,
     history_books: usize,
@@ -282,7 +289,8 @@ fn history_pace(rates: &mut [f64]) -> (f64, f64) {
 }
 
 impl Progress {
-    /// Reaching the last page is the finish. At page p, the next turn leaves p behind.
+    /// We finish on reaching the last spread. Both pages currently visible
+    /// still need to be read before turning to the next spread.
     /// Durations have no page IDs. Approximate the pages actually studied by the most
     /// recent completed pages, so a skimmed introduction doesn't dominate the estimate.
     fn forecast(&self, position: i64) -> Option<Forecast> {
@@ -290,9 +298,15 @@ impl Progress {
         if position < 1 || position >= self.page_count || self.page_count != text.len() as i64 {
             return None;
         }
-        let index = position as usize - 1;
-        let mean_chars = text.iter().map(|&v| v.max(0) as f64).sum::<f64>() / text.len() as f64;
-        let upcoming = average_load(text, index..text.len() - 1, mean_chars);
+        let width = if self.spread_size == 2 { 2 } else { 1 };
+        let index = (position as usize - 1) / width * width;
+        let finish = (text.len() - 1) / width * width;
+        if index >= finish {
+            return None;
+        }
+        let mean_chars =
+            text[..finish].iter().map(|&v| v.max(0) as f64).sum::<f64>() / finish as f64;
+        let upcoming = average_load(text, index..finish, mean_chars);
         let adjust = |load: f64| (upcoming / load).clamp(2.0 / 3.0, 1.5);
 
         // Older summaries include rapid rereads in their denominator. The modest uplift
@@ -322,20 +336,24 @@ impl Progress {
         let turns = self.pace.pages.max(0);
         let mut timed = 0;
         let mut quick = 0;
-        let mut matched = 0.0;
+        let mut quick_seconds = 0.0;
+        let mut studied_seconds = 0.0;
         for &(seconds, samples) in &self.samples {
             if seconds <= 0 || samples <= 0 {
                 continue;
             }
             if samples > turns - timed {
                 // Inconsistent merged history: ignore the entire histogram.
-                (timed, quick, matched) = (0, 0, 0.0);
+                (timed, quick, quick_seconds, studied_seconds) = (0, 0, 0.0, 0.0);
                 break;
             }
             timed += samples;
-            matched += seconds as f64 * samples as f64;
+            let duration = seconds as f64 * samples as f64;
             if seconds <= 3 {
                 quick += samples;
+                quick_seconds += duration;
+            } else {
+                studied_seconds += duration;
             }
         }
         let sustained = turns - quick;
@@ -344,17 +362,28 @@ impl Progress {
             .reading_seconds
             .filter(|s| s.is_finite() && *s > 0.0);
         let seconds_per_page = match local {
-            Some(elapsed) if sustained >= 3 && index > 0 => {
-                let start = index.saturating_sub(sustained as usize);
-                let scale = adjust(average_load(text, start..index, mean_chars));
-                // Bound time not attributed to a completed turn (e.g. an open page).
-                // A partial histogram cannot account for older time, so keep it all.
-                // Even the slowest recorded pages always contribute in full.
-                let seconds = if timed == turns {
-                    elapsed.min(matched + 3.0 * turns as f64)
+            Some(elapsed)
+                if sustained >= 3 && (elapsed > quick_seconds || studied_seconds > 0.0) =>
+            {
+                // Backtracking can leave fewer pages behind us than we timed.
+                // Require at least three for a text baseline, then weight the
+                // adjustment by how much of the timing history they represent.
+                let available = index.min(sustained as usize);
+                let scale = if available < 3 {
+                    1.0
                 } else {
-                    elapsed
+                    let past = average_load(text, index - available..index, mean_chars);
+                    let coverage = available as f64 / sustained as f64;
+                    1.0 + (adjust(past) - 1.0) * coverage
                 };
+                // Remove the same quick turns from both time and count. Subsecond
+                // flips round up to one second, so never subtract time attributed
+                // to a studied page. Preserve untracked older time in partial samples.
+                let mut seconds = (elapsed - quick_seconds).max(studied_seconds).min(elapsed);
+                if timed == turns {
+                    // Limit time on the still-open page when every turn is timed.
+                    seconds = seconds.min(studied_seconds + 3.0 * sustained as f64);
+                }
                 let observed = seconds * scale;
                 // One or two books have no robust median. Don't let an abandoned
                 // session in another volume overwhelm this volume's evidence.
@@ -370,6 +399,7 @@ impl Progress {
             _ => None,
         };
         Some(Forecast {
+            pages_to_read: (finish - index) as i64,
             seconds_per_page,
             quick_turns: quick,
             history_books: count,
@@ -571,12 +601,99 @@ mod tests {
         assert_eq!(result["quickTurns"], 34);
         assert_eq!(result["pages"], 43);
         assert_eq!(result["secondsPerPage"], (1734.0_f64 / 43.0).to_string());
-        assert_eq!(seconds(&result), 1734.0 / 16.0 * 178.0);
+        assert_eq!(seconds(&result), 1700.0 / 16.0 * 178.0);
         input["priorBooks"] = json!([{"pages":100,"characters":10000,"readingSeconds":5000.0}]);
         let personalized = run(input);
         assert_eq!(personalized["historyBooks"], 1);
         assert_eq!(personalized["secondsPerPage"], result["secondsPerPage"]);
-        assert_eq!(seconds(&personalized), (1734.0 + 600.0) / 26.0 * 178.0);
+        assert_eq!(seconds(&personalized), (1700.0 + 600.0) / 26.0 * 178.0);
+    }
+
+    #[test]
+    fn quick_turns_affect_measured_pace_but_not_studied_seconds() {
+        for flips in [0, 30, 97] {
+            for duration in 1..=3 {
+                let turns = 3 + flips;
+                let elapsed = (90 + duration * flips) as f64;
+                let result = run(json!({
+                    "pages":turns, "position":turns+1, "pageCount":turns+101,
+                    "pageCharacters":vec![100;turns+101], "readingSeconds":elapsed,
+                    "samples":[[30,3],[duration,flips]]
+                }));
+                assert_eq!(result["quickTurns"], flips);
+                assert_eq!(
+                    result["secondsPerPage"],
+                    (elapsed / turns as f64).to_string()
+                );
+                assert_eq!(seconds(&result), 3000.0);
+            }
+        }
+    }
+
+    #[test]
+    fn subsecond_turns_rounded_up_to_one_cannot_consume_sustained_time() {
+        let result = run(json!({
+            "pages":103, "position":104, "pageCount":114,
+            "pageCharacters":vec![100;114], "readingSeconds":110.0,
+            "samples":[[30,3],[1,100]]
+        }));
+        assert_eq!(result["quickTurns"], 100);
+        assert_eq!(seconds(&result), 300.0);
+    }
+
+    #[test]
+    fn backtracking_retains_timing_without_using_the_cover_as_a_baseline() {
+        for position in [1, 2, 3] {
+            for cover in [0, 100, 300] {
+                let mut pages = vec![100; 151];
+                pages[0] = cover;
+                let mut input = json!({
+                    "pages":50, "readingSeconds":2000, "position":position, "pageCount":151,
+                    "pageCharacters":pages, "samples":[[40,50]]
+                });
+                let remaining = (151 - position) as f64;
+                assert_eq!(seconds(&run(input.clone())), 40.0 * remaining);
+                input["priorBooks"] =
+                    json!([{"pages":100,"characters":10000,"readingSeconds":5000.0}]);
+                let personalized = seconds(&run(input)) / remaining;
+                assert!((42.0..45.0).contains(&personalized));
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_prefix_can_only_account_for_its_share_of_observed_turns() {
+        let mut pages = vec![100; 151];
+        pages[..10].fill(0);
+        let result = run(json!({
+            "pages":50, "readingSeconds":2000, "position":11, "pageCount":151,
+            "pageCharacters":pages, "samples":[[40,50]]
+        }));
+        // Only 10 of 50 timed pages can be matched. The maximum uplift is 10%.
+        assert!((seconds(&result) - 40.0 * 1.1 * 140.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn spreads_count_both_current_pages_and_stop_at_the_first_page_of_the_last_spread() {
+        for count in [17, 18] {
+            let mut input = json!({
+                "pages":4,"position":6,"pageCount":count,"spreadSize":2,
+                "readingSeconds":240.0,"pageCharacters":vec![100;count],"samples":[[60,4]]
+            });
+            let result = run(input.clone());
+            assert_eq!(result["remainingPages"], count - 6);
+            assert_eq!(seconds(&result), 720.0);
+            for index in [4, 5, 15] {
+                input["pageCharacters"][index] = json!(300);
+                let expected = 60.0 * (11.0 + 270.0 / 116.0);
+                assert!((seconds(&run(input.clone())) - expected).abs() < 1e-8);
+                input["pageCharacters"][index] = json!(100);
+            }
+            input["pageCharacters"][16] = json!(0);
+            assert_eq!(seconds(&run(input.clone())), 720.0);
+            input["position"] = json!(count);
+            assert_eq!(seconds(&run(input)), 0.0);
+        }
     }
 
     #[test]
@@ -618,7 +735,7 @@ mod tests {
     fn stale_or_incomplete_buckets_do_not_discard_unmatched_reading_time() {
         let mut input = mixed_volume();
         input["samples"] = json!([[1, 2], [30, 2]]);
-        assert_eq!(seconds(&run(input.clone())), 1734.0 / 48.0 * 178.0);
+        assert_eq!(seconds(&run(input.clone())), 1732.0 / 48.0 * 178.0);
         input["samples"] = json!([[1, 2], [15, i64::MAX]]);
         let result = run(input.clone());
         assert_eq!(result["quickTurns"], 0);
