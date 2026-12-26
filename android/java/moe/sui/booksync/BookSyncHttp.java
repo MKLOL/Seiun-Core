@@ -25,6 +25,11 @@ public final class BookSyncHttp {
         private ShortInput() { super("Incomplete transfer"); }
     }
 
+    /** True only for a clean end of input before the requested byte count. */
+    public static boolean isShortInput(IOException error) {
+        return error instanceof ShortInput;
+    }
+
     /** Open one already authorized URL. Never let HttpURLConnection replay a token on a redirect. */
     public static HttpURLConnection open(URL url, String method, Map<String, String> headers,
                                          int connectTimeoutMs, int readTimeoutMs) throws IOException {

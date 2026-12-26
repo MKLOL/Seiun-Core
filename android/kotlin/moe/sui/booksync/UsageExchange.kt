@@ -16,7 +16,7 @@ import java.util.zip.GZIPOutputStream
 
 /**
  * `sync/maps/usage/{deviceId}/{yyyy-MM-dd}.ndjson.gz`: one device's usage log for one of its
- * calendar days; once that month is over, `…/{yyyy-MM}.ndjson.gz` holds the whole month instead.
+ * calendar days; once that month is over, `…/{yyyy-MM}.ndjson.gz` also holds the whole month.
  */
 internal const val USAGE_PREFIX: String = "sync/maps/usage/"
 private const val USAGE_SUFFIX = ".ndjson.gz"
@@ -48,10 +48,9 @@ data class UsageDay(val date: LocalDate, val stamp: String)
 /**
  * Sends this device's usage log (lookups, bubbles, translations, reading spans) and keeps every
  * other device's, so Today, the timeline and the lookup trends count every device. Each device
- * writes (and removes) only its own keys: a gzipped file per day of the current month, and one
- * per month once it is over, after which that month's day keys are removed so the listing every
- * poll reads stays small. This device's own copy on the server is read back and merged before
- * it is ever replaced (a reinstall starts with an empty log). Today's file goes up at most every
+ * writes only its own keys, one per day of the current month, then one per finished month.
+ * Book Sync cannot atomically check the month and day versions on DELETE. Keep those daily
+ * backups because even a fresh listing can change before deletion. Today's file goes up at most every
  * [PUSH_INTERVAL_MS] while it keeps changing, and at once on a flush; other devices' files are
  * fetched whenever their ETag changes.
  */
@@ -73,13 +72,13 @@ open class UsageExchange(
     /** Key -> the ETag that failed (null for this device's own writes), when to retry, attempts. */
     private val failures = ConcurrentHashMap<String, Failure>()
 
-    /** This process's own writes -> the body's SHA-256, for listings taken before the write. */
-    private val sent = ConcurrentHashMap<String, String>()
+    /** A failed key stays visible on the statistics screen during its retry pause. */
+    val pendingError: Exception? get() = failures.values.firstNotNullOfOrNull { it.error }
 
     @Volatile private var lastPushAtMillis = 0L
     @Volatile private var cached: Index? = null
 
-    private data class Failure(val etag: String?, val retryAtMillis: Long, val attempts: Int)
+    private data class Failure(val etag: String?, val retryAtMillis: Long, val attempts: Int, val error: Exception?)
 
     @Serializable
     private data class Index(
@@ -88,8 +87,6 @@ open class UsageExchange(
         val applied: Map<String, String> = emptyMap(),
         /** This device's keys -> the server ETag of a body it wrote or merged. */
         val published: Map<String, String> = emptyMap(),
-        /** This device's keys -> SHA-256 of the body it wrote, for servers whose ETag is not one. */
-        val publishedSha: Map<String, String> = emptyMap(),
         /** This device's keys -> the stamp of the day files last sent under them. */
         val sentStamps: Map<String, String> = emptyMap(),
     )
@@ -103,7 +100,8 @@ open class UsageExchange(
     suspend fun needsRun(transport: HttpSyncKvTransport, listing: List<HttpSyncKvKeyMeta>, deviceId: String): Boolean {
         val index = loadIndex(transport)
         val listed = usageKeys(listing)
-        val current = YearMonth.from(today())
+        val local = ownDays()
+        val localKeys = localKeys(deviceId, local)
         for ((key, meta) in listed) {
             val parsed = parseUsageKey(key) ?: continue
             if (blocked(key, meta.etag)) continue
@@ -111,15 +109,12 @@ open class UsageExchange(
                 if (index.applied[key] != meta.etag) return true
                 continue
             }
-            if (index.published[key] != meta.etag) return true
-            // A day of a month that is over, still listed once its month went up: remove it.
-            if (parsed.date != null && parsed.month < current && index.published[usageMonthKey(deviceId, parsed.month)] != null) return true
+            if (index.published[key] != meta.etag || key !in localKeys) return true
         }
         val pushDue = now() - lastPushAtMillis >= PUSH_INTERVAL_MS
-        for (unit in ownUnits(deviceId)) {
-            if (blocked(unit.key, null)) continue
-            val missing = unit.key !in listed && sent[unit.key] == null
-            if ((index.sentStamps[unit.key] != unit.stamp || missing) && (unit.finished || pushDue)) return true
+        for (unit in ownUnits(deviceId, local)) {
+            if (blocked(unit.key, null) || blocked(unit.key, listed[unit.key]?.etag)) continue
+            if ((index.sentStamps[unit.key] != unit.stamp || unit.key !in listed) && (unit.finished || pushDue)) return true
         }
         return false
     }
@@ -135,6 +130,9 @@ open class UsageExchange(
         var index = loadIndex(transport)
         val errors = mutableListOf<String>()
         val listed = usageKeys(listing)
+        val local = ownDays()
+        val localKeys = localKeys(deviceId, local)
+        var mergedOwn = false
         fun skipped(key: String, etag: String?) = !retryFailed && blocked(key, etag)
 
         // 1. Other devices' days and months, and this device's own when the server holds a copy
@@ -143,7 +141,8 @@ open class UsageExchange(
             val parsed = parseUsageKey(key) ?: continue
             val own = parsed.deviceId == deviceId
             val known = if (own) index.published[key] else index.applied[key]
-            if (known == meta.etag || skipped(key, meta.etag)) continue
+            if (known == meta.etag && (!own || key in localKeys)) continue
+            if (skipped(key, meta.etag)) continue
             try {
                 if (meta.size > MAX_GZIP_BYTES) throw HttpSyncException("Usage at $key exceeds $MAX_GZIP_BYTES bytes.")
                 val fetched = transport.getBounded(key, MAX_GZIP_BYTES)
@@ -152,17 +151,15 @@ open class UsageExchange(
                     pause(key, meta.etag)
                     continue
                 }
-                val text = gunzip(fetched.body).toString(Charsets.UTF_8)
-                val days = if (parsed.date != null) mapOf(parsed.date to text) else splitByDay(text, parsed.month)
+                val days = decodeDays(fetched, parsed)
                 if (own) {
                     days.forEach { (date, lines) -> mergeOwnDay(date, lines) }
+                    mergedOwn = true
                     index = index.copy(
                         published = index.published + (key to fetched.etag),
-                        publishedSha = index.publishedSha + (key to sha256(fetched.body)),
                         // A replaced server copy may omit lines already present locally.
                         sentStamps = index.sentStamps - key,
                     )
-                    sent.remove(key)
                 } else {
                     days.forEach { (date, lines) -> storeDeviceDay(parsed.deviceId, date, lines) }
                     index = index.copy(applied = index.applied + (key to fetched.etag))
@@ -178,47 +175,47 @@ open class UsageExchange(
         // 2. This device's own days: past ones whenever they changed, today's on the push cadence.
         val pushDue = flush || now() - lastPushAtMillis >= PUSH_INTERVAL_MS
         var pushed = false
-        val units = ownUnits(deviceId)
-        val compactedDays = mutableMapOf<String, List<HttpSyncKvKeyMeta>>()
+        val units = ownUnits(deviceId, if (mergedOwn) ownDays() else local)
         for (unit in units) {
             if (!unit.finished && !pushDue) continue
             val onServer = listed[unit.key]
-            // A server copy this install has not merged yet is never overwritten unread.
             if (onServer != null && index.published[unit.key] != onServer.etag) continue
-            if (skipped(unit.key, null)) continue
-            // A day can only be removed if it is included in this month's snapshot and the
-            // listed version was merged. Recheck the monthly bytes before retiring any days.
-            val daysToCompact = unit.days.mapNotNull { day ->
-                val key = usageDayKey(deviceId, day.date)
-                if (key == unit.key) return@mapNotNull null
-                listed[key]?.takeIf { index.published[key] == it.etag && !skipped(key, it.etag) }
-            }
-            if (daysToCompact.isEmpty() && index.sentStamps[unit.key] == unit.stamp &&
-                (onServer != null || sent[unit.key] != null)
-            ) continue
+            if (skipped(unit.key, null) || skipped(unit.key, onServer?.etag)) continue
+            if (onServer != null && index.sentStamps[unit.key] == unit.stamp) continue
             try {
-                val (stamp, bytes) = snapshotDays(unit.days)
+                // The listing may predate a queued pass, and a local file may have been restored
+                // or shortened after we acknowledged the remote ETag. Merge the actual target
+                // before replacing it, including when the listing said it did not exist.
+                val current = transport.getBounded(unit.key, MAX_GZIP_BYTES)
+                var days = unit.days
+                if (current != null) {
+                    val parsed = checkNotNull(parseUsageKey(unit.key))
+                    val restored = decodeDays(current, parsed)
+                    restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
+                    if (restored.keys.any { date -> days.none { it.date == date } }) {
+                        // Merging a month can introduce whole files missing from this snapshot.
+                        days = ownDays().filter { YearMonth.from(it.date) == parsed.month }
+                        check(days.map { it.date }.containsAll(restored.keys))
+                    }
+                }
+                val (stamp, bytes) = snapshotDays(days)
                 if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at ${unit.key} exceeds $MAX_TEXT_BYTES bytes.")
                 val body = gzip(bytes)
                 if (body.size > MAX_GZIP_BYTES) throw HttpSyncException("Compressed usage at ${unit.key} exceeds $MAX_GZIP_BYTES bytes.")
-                val sha = sha256(body)
-                val current = (onServer != null && (onServer.etag == "sha256:$sha" || index.publishedSha[unit.key] == sha)) ||
-                    (daysToCompact.isEmpty() && onServer == null && sent[unit.key] == sha)
-                if (!current) {
+                val etag = if (current != null && current.body.contentEquals(body)) {
+                    current.etag
+                } else {
                     val written = transport.put(unit.key, GZIP_CONTENT_TYPE, body)
                     if (written.key != unit.key || written.size != body.size.toLong() || written.etag.isBlank() ||
-                        (written.etag.startsWith("sha256:") && written.etag != "sha256:$sha")
+                        (written.etag.startsWith("sha256:") && written.etag != "sha256:${sha256(body)}")
                     ) throw HttpSyncException("Book Sync could not verify usage at ${unit.key}.")
-                    index = index.copy(
-                        published = index.published + (unit.key to written.etag),
-                        publishedSha = index.publishedSha + (unit.key to sha),
-                    )
-                    sent[unit.key] = sha
                     pushed = true
+                    written.etag
                 }
-                // Recorded only once the server holds it.
-                index = index.copy(sentStamps = index.sentStamps + (unit.key to stamp))
-                if (daysToCompact.isNotEmpty()) compactedDays[unit.key] = daysToCompact
+                index = index.copy(
+                    published = index.published + (unit.key to etag),
+                    sentStamps = index.sentStamps + (unit.key to stamp),
+                )
                 failures.remove(unit.key)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -227,45 +224,11 @@ open class UsageExchange(
             }
         }
 
-        // 3. A monthly upload can race a replacement of the month or any individual day.
-        // One fresh listing per compacted month checks both before the unconditional DELETEs.
-        for ((monthKey, days) in compactedDays) {
-            val fresh = try {
-                listBookSyncKeys(transport, monthKey.removeSuffix(USAGE_SUFFIX)) {
-                    HttpSyncException("Invalid usage listing cursor.")
-                }.associate { it.key to it.etag }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                fail(monthKey, null, errors, error)
-                continue
-            }
-            if (fresh[monthKey] != index.published[monthKey]) continue
-            for (meta in days) {
-                val key = meta.key
-                if (fresh[key] != meta.etag) continue
-                try {
-                    transport.delete(key)
-                    failures.remove(key)
-                    sent.remove(key)
-                    index = index.copy(
-                        published = index.published - key,
-                        publishedSha = index.publishedSha - key,
-                        sentStamps = index.sentStamps - key,
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    fail(key, meta.etag, errors, error)
-                }
-            }
-        }
-
-        val live = listed.keys + units.map { it.key } + sent.keys
+        val live = listed.keys + units.map { it.key }
+        failures.keys.retainAll(live)
         index = index.copy(
             applied = index.applied.filterKeys { it in live },
             published = index.published.filterKeys { it in live },
-            publishedSha = index.publishedSha.filterKeys { it in live },
             sentStamps = index.sentStamps.filterKeys { it in live },
         )
         if (pushed) lastPushAtMillis = now()
@@ -273,10 +236,23 @@ open class UsageExchange(
         return errors
     }
 
+    /** Both individual keys and their aggregate can describe the same local file. */
+    private fun localKeys(deviceId: String, days: List<UsageDay>) = buildSet {
+        for (day in days) {
+            add(usageDayKey(deviceId, day.date))
+            add(usageMonthKey(deviceId, YearMonth.from(day.date)))
+        }
+    }
+
+    private fun decodeDays(fetched: HttpSyncKvFetched, key: UsageSyncKey): Map<LocalDate, String> {
+        val text = gunzip(fetched.body).decodeToString(throwOnInvalidSequence = true)
+        return if (key.date != null) mapOf(key.date to text) else splitByDay(text, key.month)
+    }
+
     /** This device's day files as what it sends: each day of the current month, each month before as one. */
-    private suspend fun ownUnits(deviceId: String): List<OwnUpload> {
+    private fun ownUnits(deviceId: String, local: List<UsageDay>): List<OwnUpload> {
         val current = YearMonth.from(today())
-        return ownDays().groupBy { YearMonth.from(it.date) }.flatMap { (month, days) ->
+        return local.groupBy { YearMonth.from(it.date) }.flatMap { (month, days) ->
             if (month < current) {
                 listOf(OwnUpload(usageMonthKey(deviceId, month), days, finished = true))
             } else {
@@ -310,15 +286,15 @@ open class UsageExchange(
     private fun blocked(key: String, etag: String?): Boolean =
         failures[key]?.let { it.etag == etag && now() < it.retryAtMillis } == true
 
-    private fun pause(key: String, etag: String?): Failure {
+    private fun pause(key: String, etag: String?, error: Exception? = null): Failure {
         val previous = failures[key]
         val attempts = if (previous != null && previous.etag == etag) previous.attempts + 1 else 1
         val pause = (FIRST_RETRY_MS shl (attempts - 1).coerceAtMost(8)).coerceAtMost(MAX_RETRY_MS)
-        return Failure(etag, now() + pause, attempts).also { failures[key] = it }
+        return Failure(etag, now() + pause, attempts, error).also { failures[key] = it }
     }
 
     private fun fail(key: String, etag: String?, errors: MutableList<String>, error: Exception) {
-        pause(key, etag)
+        pause(key, etag, error)
         errors += "$key: ${error.message ?: error.javaClass.simpleName}"
     }
 
@@ -329,14 +305,15 @@ open class UsageExchange(
         if (stored?.scope == scope) return stored.also { cached = it }
         // Another account (or server): its devices' days are not this account's.
         if (stored != null || cached != null) clearDeviceDays()
-        sent.clear()
+        failures.clear()
+        lastPushAtMillis = 0L
         return Index(scope = scope).also { cached = it }
     }
 
     private fun saveIndex(index: Index) {
         if (cached == index && hasIndex()) return
-        cached = index
         saveIndexText(json.encodeToString(Index.serializer(), index))
+        cached = index
     }
 
     private fun sha256(bytes: ByteArray): String =

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 package moe.sui.booksync;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -180,9 +181,21 @@ public final class BookSyncClient {
     }
 
     public static String nextCursor(JSONObject page, String prefix, String cursor) throws IOException, JSONException {
-        if (!page.getBoolean("truncated")) return null;
+        if (!(page.opt("truncated") instanceof Boolean))
+            throw new IOException("Missing Book Sync pagination status.");
+        if (!page.getBoolean("truncated")) {
+            if (!page.isNull("nextCursor")) throw new IOException("Unexpected Book Sync listing cursor.");
+            return null;
+        }
+        JSONArray rows = page.getJSONArray("keys");
+        JSONObject last = rows.optJSONObject(rows.length() - 1);
         String next = page.getString("nextCursor");
-        if (!next.startsWith(prefix) || next.length() > 512 || next.compareTo(cursor) <= 0)
+        // The server resumes strictly after the final key, so a jump loses records.
+        // Read-only backup pickers can skip a damaged row. Scans that may write
+        // have already rejected unidentified keys before reaching this point.
+        boolean mismatched = last != null && last.opt("key") instanceof String && !next.equals(last.opt("key"));
+        if (rows.length() == 0 || mismatched || !next.startsWith(prefix)
+                || next.length() > 512 || next.compareTo(cursor) <= 0)
             throw new IOException("Book Sync returned invalid pagination metadata.");
         return next;
     }

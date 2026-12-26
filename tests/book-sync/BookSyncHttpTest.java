@@ -85,7 +85,13 @@ public final class BookSyncHttpTest {
         check("abc".equals(output.toString("UTF-8")));
         check(BookSyncHttp.copy(input, output, 3, true, null, null) == 3);
         check("abcdef".equals(output.toString("UTF-8")));
-        expect(EOFException.class, () -> BookSyncHttp.copy(stream("x"), output, 2, true, null, null));
+        try {
+            BookSyncHttp.copy(stream("x"), output, 2, true, null, null);
+            throw new AssertionError("short input accepted");
+        } catch (EOFException end) {
+            check(BookSyncHttp.isShortInput(end));
+        }
+        check(!BookSyncHttp.isShortInput(new EOFException("dropped connection")));
         expect(BookSyncHttp.TooLarge.class, () -> BookSyncHttp.copy(stream("xx"), output, 1, true, null, null));
         expect(InterruptedIOException.class, () -> BookSyncHttp.copy(stream("x"), output, -1, true,
                 () -> { throw new InterruptedIOException(); }, null));
@@ -144,15 +150,27 @@ public final class BookSyncHttpTest {
                 Pattern.compile("[a-z]+/[0-9]+"), 8, true);
         String list = "kv?prefix=stats%2F&limit=200";
         String cursor = "&cursor=stats%2Fmine%2F1";
-        new Response(list, 200, page("stats/mine/1", row("mine/1"), row("other/bad")));
+        new Response(list, 200, page("stats/mine/1", row("a/bad"), row("mine/1")));
         new Response(list + cursor, 200, page(null, row("other/2")));
         BookSyncRecords.Index index = store.scan("mine", -1);
         check(index.keys.equals(Map.of("mine/1", HASH, "other/2", HASH)) && index.skipped == 1);
         check(index.modified.get("mine/1") % 1000 == 123);
+        String damaged = new JSONObject().put("keys", new JSONArray().put(JSONObject.NULL))
+                .put("truncated", true).put("nextCursor", "stats/mine/1").toString();
+        new Response(list, 200, damaged);
+        new Response(list + cursor, 200, page(null, row("other/2")));
+        BookSyncRecords.Index recoverable = store.scan(null, -1);
+        check(recoverable.keys.containsKey("other/2") && recoverable.skipped == 1);
+        new Response(list, 200, damaged);
+        expect(IOException.class, () -> store.scan("mine", -1));
         new Response(list, 200, page(null, row("mine/invalid")));
         expect(IOException.class, () -> store.scan("mine", -1));
-        new Response(list, 200, page("stats/mine/1"));
-        new Response(list + cursor, 200, page("stats/mine/1"));
+        new Response(list, 200, page("stats/mine/9", row("mine/1")));
+        expect(IOException.class, () -> store.scan("mine", -1));
+        new Response(list, 200, new JSONObject(page("stats/mine/9", row("mine/1"))).put("truncated", false).toString());
+        expect(IOException.class, () -> store.scan("mine", -1));
+        new Response(list, 200, page("stats/mine/1", row("mine/1")));
+        new Response(list + cursor, 200, page("stats/mine/1", row("mine/1")));
         expect(IOException.class, () -> store.scan("mine", -1));
         new Response(list + "&since=1970-01-01T00%3A00%3A00.001Z", 200, page(null));
         check(store.scan(null, 1).keys.isEmpty());

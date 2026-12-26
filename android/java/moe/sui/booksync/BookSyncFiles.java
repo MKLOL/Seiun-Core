@@ -116,6 +116,14 @@ public final class BookSyncFiles {
 
     public File download(String path, long sizeBytes, File target, LongConsumer progress,
                          BooleanSupplier cancelled) throws IOException {
+        return download(path, sizeBytes, target, progress, cancelled, () -> {});
+    }
+
+    @FunctionalInterface public interface BeforePublish { void check() throws IOException; }
+
+    /** A size match alone cannot identify a revision selected from a stale catalog. */
+    public File download(String path, long sizeBytes, File target, LongConsumer progress,
+                         BooleanSupplier cancelled, BeforePublish beforePublish) throws IOException {
         check(cancelled);
         if (sizeBytes <= 0 || sizeBytes > Long.MAX_VALUE - RESERVE) throw new IOException("Invalid download size.");
         String relative = "files/" + BookSyncClient.encodePath(path);
@@ -146,6 +154,8 @@ public final class BookSyncFiles {
                 }
             }
         }
+        check(cancelled);
+        beforePublish.check();
         check(cancelled);
         if (part.length() != sizeBytes || target.exists() || !part.renameTo(target))
             throw new IOException("Could not finish saving the file.");
@@ -178,7 +188,9 @@ public final class BookSyncFiles {
                 throw error(status);
             }
             String tag = request.getHeaderField("ETag");
-            if (!strong(tag) || (status == 206
+            // A full response to If-Range may be a same-size replacement. Keep the
+            // original partial intact until the caller has selected the new revision.
+            if (!strong(tag) || (expected != null && !expected.equals(tag)) || (status == 206
                     ? !BookSyncHttp.validRange(request, start, end, size, start > 0 ? expected : tag)
                     : request.getHeaderField("Content-Range") != null || !BookSyncHttp.validBody(request, size)))
                 throw new IOException("The file changed or Sec sent an invalid range. Refresh the list.");

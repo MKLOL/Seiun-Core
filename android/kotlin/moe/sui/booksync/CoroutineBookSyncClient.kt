@@ -668,11 +668,16 @@ open class CoroutineBookSyncClient(
             if (code !in 200..299) throw httpFailure(connection, code, raw)
             val page = json.decodeFromString(HttpSyncKvList.serializer(), raw)
             // The KV server orders by key and uses the final key as its continuation cursor.
-            if (page.truncated) {
-                val next = page.nextCursor
-                if (next.isNullOrBlank() || page.keys.isEmpty() || (cursor != null && next <= cursor)) {
-                    throw HttpSyncException("Invalid Book Sync listing cursor.")
+            var previous = cursor.orEmpty()
+            for (row in page.keys) {
+                if (row.key.isBlank() || row.key <= previous || row.etag.isBlank()) {
+                    throw HttpSyncException("Invalid Book Sync listing metadata.")
                 }
+                previous = row.key
+            }
+            val expected = if (page.truncated) page.keys.lastOrNull()?.key else null
+            if ((page.truncated && expected == null) || page.nextCursor != expected) {
+                throw HttpSyncException("Invalid Book Sync listing cursor.")
             }
             page
         } catch (e: HttpSyncException) {
