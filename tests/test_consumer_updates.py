@@ -44,6 +44,15 @@ class TestPins(unittest.TestCase):
     def update(self, *args):
         return subprocess.run([sys.executable, self.script, *args], cwd=self.core,
                               text=True, capture_output=True)
+    def test_current_relative_remote_and_legacy_checkout(self):
+        git(self.app, 'config', '-f', '.gitmodules', 'submodule.core.url', '../Seiun-Core.git')
+        git(self.app, 'commit', '-qam', 'use renamed repository')
+        git(self.core, 'push', '-q', 'origin', 'main')
+        result = self.update(self.app, self.other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for app in (self.app, self.other):
+            self.assertEqual(git(app, 'rev-parse', ':core'), self.new)
+
     def test_check_does_not_fetch_into_module(self):
         git(self.core, 'push', '-q', 'origin', 'main')
         r = self.update('--check', self.app)

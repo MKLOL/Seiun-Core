@@ -59,13 +59,15 @@ def main():
         matches = []
         for line in config.splitlines():
             key, url = line.split(maxsplit=1)
-            if url.removesuffix(".git").rstrip("/").split("/")[-1] != "Sui-Study-Core":
+            # Existing consumers can still use the original repository name.
+            repository = url.rstrip("/").removesuffix(".git").split("/")[-1]
+            if repository not in {"Seiun-Core", "Sui-Study-Core"}:
                 continue
             path = git(root, "config", "-f", ".gitmodules", "--get", key[:-3] + "path")
             if (root / path).is_relative_to(app):
                 matches.append(root / path)
         if len(matches) != 1:
-            parser.error(f"Expected one Sui-Study-Core submodule under {app}, found {len(matches)}")
+            parser.error(f"Expected one Seiun-Core submodule under {app}, found {len(matches)}")
         module = matches[0]
         if not (module / ".git").exists():
             parser.error(f"Initialize the submodule at {module} first")
