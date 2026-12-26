@@ -59,6 +59,7 @@ data class UsageDay(val date: LocalDate, val stamp: String)
 open class UsageExchange(
     private val ownDays: suspend () -> List<UsageDay>,
     private val snapshotDays: suspend (List<UsageDay>) -> Pair<String, ByteArray>,
+    /** Adds the lines the day's file lacks. Creates the file even without lines, so [ownDays] lists it. */
     private val mergeOwnDay: suspend (LocalDate, String) -> Unit,
     private val storeDeviceDay: suspend (String, LocalDate, String) -> Unit,
     private val clearDeviceDays: suspend () -> Unit,
@@ -113,8 +114,11 @@ open class UsageExchange(
             }
             if (index.published[key] != meta.etag || key !in localKeys) return true
         }
+        val units = ownUnits(deviceId, local)
+        // Nothing is left to retry for a key deleted from the server, and no [run] may follow to say so.
+        failures.keys.retainAll(listed.keys + units.map { it.key })
         val pushDue = now() - lastPushAtMillis >= PUSH_INTERVAL_MS
-        for (unit in ownUnits(deviceId, local)) {
+        for (unit in units) {
             if (blocked(unit.key, null) || blocked(unit.key, listed[unit.key]?.etag)) continue
             if ((index.sentStamps[unit.key] != unit.stamp || unit.key !in listed) && (unit.finished || pushDue)) return true
         }
@@ -158,6 +162,8 @@ open class UsageExchange(
                 val days = decodeDays(fetched, parsed, own)
                 if (own) {
                     days.forEach { (date, lines) -> mergeOwnDay(date, lines) }
+                    // A month without events names no day. Without a local file it is missing on every pass.
+                    if (days.isEmpty() && key !in localKeys) mergeOwnDay(parsed.month.atDay(1), "")
                     mergedOwn = true
                     index = index.copy(
                         published = index.published + (key to fetched.etag),
@@ -292,7 +298,9 @@ open class UsageExchange(
     }
 
     private suspend fun decodeDays(fetched: HttpSyncKvFetched, key: UsageSyncKey, own: Boolean): Map<LocalDate, String> {
-        val text = gunzip(fetched.body).decodeToString(throwOnInvalidSequence = true)
+        // A write cut short inside a character damages one line, not the whole day. Read it with the
+        // same decoder as the local files, so that the line still counts as the one stored here.
+        val text = gunzip(fetched.body).inputStream().bufferedReader().readText()
         return if (key.date != null) mapOf(key.date to text) else splitByDay(text, key.month, own)
     }
 

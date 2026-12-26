@@ -58,6 +58,7 @@ class UsageExchangeTest {
         assertEquals(1, errors.size)
         assertEquals(412, (exchange.pendingError as HttpSyncException).httpCode)
         assertFalse(exchange.needsRun(store, emptyList(), "phone"))
+        assertEquals("an upload still waiting stays reported", 412, (exchange.pendingError as HttpSyncException).httpCode)
         // The next explicit attempt sees the same bytes already there. No fourth PUT is needed.
         val body = UsageExchange.gzip("local\npeer1\npeer2\npeer3\n".toByteArray())
         store.current = HttpSyncKvFetched(body, "application/gzip", "now", "v4")
@@ -84,5 +85,86 @@ class UsageExchangeTest {
         assertEquals(2, store.reads)
         assertNull(exchange.pendingError)
         assertEquals("", index)
+    }
+
+    private fun exchange(
+        ownDays: () -> List<UsageDay> = { emptyList() },
+        snapshot: () -> ByteArray = { ByteArray(0) },
+        mergeOwnDay: (LocalDate, String) -> Unit = { _, _ -> },
+        storeDeviceDay: (String) -> Unit = {},
+    ) = UsageExchange(
+        ownDays = { ownDays() },
+        snapshotDays = { days -> days.joinToString("|") { it.stamp } to snapshot() },
+        mergeOwnDay = { day, text -> mergeOwnDay(day, text) },
+        storeDeviceDay = { _, _, text -> storeDeviceDay(text) }, clearDeviceDays = {},
+        usageInstantZone = { _, _ -> ZoneOffset.UTC },
+        readIndex = { index }, hasIndex = { index.isNotEmpty() }, saveIndexText = { index = it },
+        today = { date },
+    )
+
+    private fun listed(key: String, etag: String) = HttpSyncKvKeyMeta(key, "now", etag, 1, "application/gzip")
+
+    @Test fun aLineCutInsideACharacterLosesOnlyItself() = runBlocking {
+        var bytes = "朝\n".toByteArray() + "食".toByteArray().first() + "\n夜\n".toByteArray()
+        val peer = mutableListOf<String>()
+        val exchange = exchange(
+            ownDays = { listOf(UsageDay(date, bytes.size.toString())) }, snapshot = { bytes },
+            mergeOwnDay = { _, text ->
+                val known = bytes.inputStream().bufferedReader().readLines()
+                for (line in text.lines()) if (line.isNotEmpty() && line !in known) bytes += "$line\n".toByteArray()
+            },
+            storeDeviceDay = { peer += it },
+        )
+        val sent = mutableListOf<ByteArray>()
+        val store = object : Store() {
+            override suspend fun putIfUnchanged(
+                key: String, contentType: String, body: ByteArray, expectedEtag: String?,
+            ): HttpSyncKvWriteResponse {
+                assertEquals("v1", expectedEtag)
+                sent += UsageExchange.gunzip(body)
+                return HttpSyncKvWriteResponse(key, "now", "v2", body.size.toLong(), contentType)
+            }
+        }
+        store.current = HttpSyncKvFetched(UsageExchange.gzip(bytes), "application/gzip", "now", "v1")
+        val original = bytes
+        val listing = listOf(listed(key, "v1"), listed(usageDayKey("tablet", date), "v1"))
+        assertEquals(emptyList<String>(), exchange.run(store, listing, "phone", flush = true, retryFailed = false))
+        assertTrue(peer.single().lines().containsAll(listOf("朝", "夜")))
+        assertEquals("the damaged line is not added again", original.toList(), bytes.toList())
+
+        bytes += "昼\n".toByteArray()
+        assertEquals(emptyList<String>(), exchange.run(store, listing, "phone", flush = true, retryFailed = false))
+        assertEquals(bytes.toList(), sent.single().toList())
+        assertNull(exchange.pendingError)
+    }
+
+    @Test fun anOwnMonthWithoutEventsIsNotFetchedAgainOnEveryPass() = runBlocking {
+        val days = sortedSetOf<LocalDate>()
+        val exchange = exchange(
+            ownDays = { days.map { UsageDay(it, "$it") } },
+            mergeOwnDay = { day, text -> assertEquals("", text); days += day },
+        )
+        val store = Store()
+        store.current = HttpSyncKvFetched(UsageExchange.gzip(ByteArray(0)), "application/gzip", "now", "v1")
+        val listing = listOf(listed("sync/maps/usage/phone/2026-10.ndjson.gz", "v1"))
+        assertEquals(emptyList<String>(), exchange.run(store, listing, "phone", flush = true, retryFailed = false))
+        assertEquals(setOf(LocalDate.parse("2026-10-01")), days)
+        assertFalse(exchange.needsRun(store, listing, "phone"))
+        val reads = store.reads
+        assertEquals(emptyList<String>(), exchange.run(store, listing, "phone", flush = true, retryFailed = false))
+        assertEquals(reads, store.reads)
+    }
+
+    @Test fun aFailureEndsWhenItsKeyIsNeitherListedNorWaitingToBeSent() = runBlocking {
+        val exchange = exchange()
+        val store = Store()
+        store.current = HttpSyncKvFetched(byteArrayOf(0), "application/gzip", "now", "v1")
+        val listing = listOf(listed(usageDayKey("tablet", date), "v1"))
+        assertEquals(1, exchange.run(store, listing, "phone", flush = false, retryFailed = false).size)
+        assertFalse("the retry waits", exchange.needsRun(store, listing, "phone"))
+        assertTrue("a listed key stays reported", exchange.pendingError != null)
+        // Deleted from the server: no pass follows, because nothing is left to transfer.
+        assertFalse(exchange.needsRun(store, emptyList(), "phone"))
+        assertNull(exchange.pendingError)
     }
 }
