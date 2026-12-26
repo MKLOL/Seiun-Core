@@ -106,7 +106,7 @@ public nonisolated struct HttpSyncBookParts: Sendable {
             let name = "\(offset / Int64(partBytes)).part"
             let file = zip.deletingLastPathComponent().appendingPathComponent(name)
             let count = Int(min(Int64(partBytes), size - offset))
-            guard try await transport.downloadToFile(key: prefix + name, targetURL: file) != nil else {
+            guard try await transport.downloadBookPart(key: prefix + name, targetURL: file, expectedBytes: count) != nil else {
                 throw HttpSyncError("A large book part is missing. Try syncing again from the original device.")
             }
             defer { try? fm.removeItem(at: file) }
@@ -143,6 +143,9 @@ public nonisolated struct BookSyncArchive<Format: Codable & Equatable & Sendable
     public func upload(_ zipURL: URL, syncId: String, standard: HttpSyncPayloadKeys, split: HttpSyncPayloadKeys,
                        existing: BookSyncManifest<Format>?, manifest: BookSyncManifest<Format>,
                        transport: any HttpSyncKvTransport) async throws {
+        // A standard PUT would replace the bytes beneath an existing manifest. Fail before
+        // the first write if this caller cannot publish the corresponding manifest.
+        try requireVerifiedContentSha(manifest)
         let size = manifest.sizeBytes, sha = manifest.sha256
         let large = size > parts.threshold
         let keys = large ? split : standard
@@ -247,14 +250,18 @@ public nonisolated struct BookSyncArchive<Format: Codable & Equatable & Sendable
         keys: HttpSyncPayloadKeys,
         manifest: BookSyncManifest<Format>
     ) async throws {
-        guard manifest.contentSha256 != nil else {
-            throw HttpSyncError("Cannot publish an unverified payload content hash.")
-        }
+        try requireVerifiedContentSha(manifest)
         _ = try await transport.put(
             key: keys.manifest,
             contentType: "application/json; charset=utf-8",
             body: try JSONEncoder().encode(manifest)
         )
+    }
+
+    private func requireVerifiedContentSha(_ manifest: BookSyncManifest<Format>) throws {
+        guard manifest.contentSha256 != nil else {
+            throw HttpSyncError("Cannot publish an unverified payload content hash.")
+        }
     }
 
     public static func sha256OfFile(_ url: URL) throws -> String {

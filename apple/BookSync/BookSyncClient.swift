@@ -201,13 +201,21 @@ public nonisolated final class HttpSyncKvClient: HttpSyncKvTransport {
     }
 
     public func downloadToFile(key: String, targetURL: URL) async throws -> HttpSyncKvFileFetched? {
+        try await downloadToFile(key: key, targetURL: targetURL, expectedPartBytes: nil)
+    }
+
+    public func downloadBookPart(key: String, targetURL: URL, expectedBytes: Int) async throws -> HttpSyncKvFileFetched? {
+        try await downloadToFile(key: key, targetURL: targetURL, expectedPartBytes: expectedBytes)
+    }
+
+    private func downloadToFile(key: String, targetURL: URL, expectedPartBytes: Int?) async throws -> HttpSyncKvFileFetched? {
         let request = try makeRequest("get", ["key": key])
         if let background {
             for attempt in 0...Self.maxRateLimitRetries {
                 do {
                     try Task.checkCancellation()
                     try await Self.requestGate.wait()
-                    return try await background().download(request, to: targetURL) { [onTransfer] done, total in
+                    return try await background().download(request, to: targetURL, expectedPartBytes: expectedPartBytes) { [onTransfer] done, total in
                         onTransfer(.init(key: key, uploading: false, completed: done, total: total))
                     }
                 } catch {

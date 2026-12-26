@@ -107,6 +107,17 @@ public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
         truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated)
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
     }
+
+    /// An incomplete listing must never be mistaken for a complete inventory. Keep the
+    /// server's cursor opaque, remembering every page so longer cycles also fail.
+    public func nextCursor(checking seen: inout Set<String>) throws -> String? {
+        guard truncated == true else { return nil }
+        guard let nextCursor, !nextCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              seen.insert(nextCursor).inserted else {
+            throw HttpSyncError("The server truncated its metadata list without a new cursor.")
+        }
+        return nextCursor
+    }
 }
 
 /// Response of a `PUT /v1/kv/{key}` (or multipart complete).
@@ -188,6 +199,10 @@ public nonisolated protocol HttpSyncKvTransport: Sendable {
     /// Downloads `key` into `targetURL` without holding the whole body in memory. `nil` on 404.
     func downloadToFile(key: String, targetURL: URL) async throws -> HttpSyncKvFileFetched?
 
+    /// An immutable part may have finished in the background before the importer restarted.
+    /// The assembled archive must still be checked against the manifest.
+    func downloadBookPart(key: String, targetURL: URL, expectedBytes: Int) async throws -> HttpSyncKvFileFetched?
+
     /// Lists key metadata for one page (no values). Callers auto-paginate via `nextCursor`.
     func list(prefix: String?, since: String?, cursor: String?, limit: Int?) async throws -> HttpSyncKvList
 
@@ -203,8 +218,12 @@ public nonisolated extension HttpSyncKvTransport {
         return fetched
     }
 
-    /// Convenience: walk every page of a listing, applying `handle` to each key's metadata.
-    /// Mirrors Android's `do { list(...) } while (cursor != null && page.truncated)` loop.
+    /// Without an authenticated checkpoint, always fetch the part.
+    func downloadBookPart(key: String, targetURL: URL, expectedBytes: Int) async throws -> HttpSyncKvFileFetched? {
+        try await downloadToFile(key: key, targetURL: targetURL)
+    }
+
+    /// Walk every page of a listing, applying `handle` to each key's metadata.
     func listAll(
         prefix: String?,
         since: String?,
@@ -212,11 +231,12 @@ public nonisolated extension HttpSyncKvTransport {
         handle: (HttpSyncKvKeyMeta) -> Void
     ) async throws {
         var cursor: String? = nil
+        var seen = Set<String>()
         repeat {
+            try Task.checkCancellation()
             let page = try await list(prefix: prefix, since: since, cursor: cursor, limit: limit)
+            cursor = try page.nextCursor(checking: &seen)
             for meta in page.keys { handle(meta) }
-            cursor = page.nextCursor
-            if page.truncated != true { break }
         } while cursor != nil
     }
 }

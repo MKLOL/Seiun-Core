@@ -2,7 +2,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-import SuiStudy
+@testable import SuiStudy
 
 /// Exercise the public transport surface with no network, no personal library and no Rust linker.
 private actor MemoryBookSync: HttpSyncKvTransport {
@@ -10,6 +10,10 @@ private actor MemoryBookSync: HttpSyncKvTransport {
     var writes: [String] = []
     var downloads: [String] = []
     var reads: [String] = []
+    var pages: [HttpSyncKvList] = []
+    var cursors: [String?] = []
+
+    init(pages: [HttpSyncKvList] = []) { self.pages = pages }
 
     private func meta(_ key: String, _ data: Data) -> HttpSyncKvKeyMeta {
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -35,7 +39,9 @@ private actor MemoryBookSync: HttpSyncKvTransport {
         return .init(contentType: "application/octet-stream", lastModified: "stamp", etag: meta(key, body).etag!)
     }
     func list(prefix: String?, since: String?, cursor: String?, limit: Int?) -> HttpSyncKvList {
-        .init(keys: objects.filter { $0.key.hasPrefix(prefix ?? "") }.map { meta($0.key, $0.value) })
+        cursors.append(cursor)
+        if !pages.isEmpty { return pages.removeFirst() }
+        return .init(keys: objects.filter { $0.key.hasPrefix(prefix ?? "") }.map { meta($0.key, $0.value) })
     }
     func delete(key: String) { objects.removeValue(forKey: key) }
 }
@@ -103,6 +109,83 @@ final class BookSyncTests: XCTestCase {
             XCTAssertEqual(error.statusCode, 403)
             XCTAssertEqual(error.message, "Denied")
         }
+    }
+
+    func testInvalidManifestNeverReplacesAnExistingArchiveOrUploadsParts() async throws {
+        let dir = try directory()
+        let url = dir.appendingPathComponent("new.zip")
+        let bytes = Data("replacement".utf8)
+        try bytes.write(to: url)
+        let standard = HttpSyncPayloadKeys(syncId: "book", manga: true)
+        let split = HttpSyncPayloadKeys(syncId: "book", manga: true, split: true)
+        let digest = try BookSyncArchive<String>.sha256OfFile(url)
+        let manifest = BookSyncManifest(sha256: digest, sizeBytes: Int64(bytes.count), originalName: "book", format: "mokuro")
+        for threshold: Int64 in [1, 128] {
+            let store = MemoryBookSync()
+            let old = Data("original".utf8)
+            _ = await store.put(key: standard.zip, contentType: "application/zip", body: old)
+            let archive = BookSyncArchive<String>(parts: .init(threshold: threshold, partBytes: 4))
+            do {
+                try await archive.upload(url, syncId: "book", standard: standard, split: split,
+                                         existing: nil, manifest: manifest, transport: store)
+                XCTFail("Missing content hash was accepted")
+            } catch let error as HttpSyncError {
+                XCTAssertTrue(error.message.contains("unverified"))
+            }
+            let writes = await store.writes, stored = await store.objects
+            XCTAssertEqual(writes, [standard.zip])
+            XCTAssertEqual(stored, [standard.zip: old])
+        }
+    }
+
+    func testPaginationRejectsMissingBlankRepeatedAndCyclicCursors() async throws {
+        let invalid: [[String?]] = [[nil], [""], [" "], ["a", "a"], ["a", "b", "a"]]
+        for values in invalid {
+            let store = MemoryBookSync(pages: values.map { .init(keys: [], truncated: true, nextCursor: $0) })
+            do {
+                try await store.listAll(prefix: nil, since: nil) { _ in }
+                XCTFail("Accepted an incomplete inventory")
+            } catch let error as HttpSyncError {
+                XCTAssertTrue(error.message.contains("cursor"))
+            }
+            let cursors = await store.cursors
+            XCTAssertEqual(cursors.count, values.count)
+        }
+        let store = MemoryBookSync(pages: [
+            .init(keys: [], truncated: true, nextCursor: "opaque=="),
+            .init(keys: [.init(key: "last", lastModified: "")], truncated: false, nextCursor: "ignored")
+        ])
+        var keys: [String] = []
+        try await store.listAll(prefix: nil, since: nil) { keys.append($0.key) }
+        let cursors = await store.cursors
+        XCTAssertEqual(cursors, [nil, "opaque=="])
+        XCTAssertEqual(keys, ["last"])
+    }
+
+    func testCompletedPartRequiresExactRequestSizeAndCompletedResponse() throws {
+        let dir = try directory(), data = Data("immutable".utf8)
+        func record(_ token: String, part: Int = 0) -> HttpSyncDownloadRecord {
+            var request = URLRequest(url: URL(string: "https://sync.invalid/book-parts/v1/book/id/\(part).part")!)
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            return .init(request: request, destination: dir.appendingPathComponent("0.part"))
+        }
+        let original = record("fixture")
+        try original.prepare()
+        let staged = dir.appendingPathComponent("staged")
+        try data.write(to: staged)
+        try original.install(staged: staged, fetched: .init(contentType: "application/octet-stream", lastModified: "", etag: "saved"))
+        let restored = record("fixture")
+        XCTAssertEqual(restored.completedPart(expectedBytes: data.count)?.etag, "saved")
+        XCTAssertNil(restored.completedPart(expectedBytes: data.count + 1))
+        XCTAssertNil(record("rotated").completedPart(expectedBytes: data.count))
+        XCTAssertNil(record("fixture", part: 1).completedPart(expectedBytes: data.count))
+        try restored.saveResumeData(Data("unfinished".utf8))
+        XCTAssertNil(restored.completedPart(expectedBytes: data.count))
+        try restored.saveResumeData(nil)
+        try Data("invalid".utf8).write(to: restored.responseURL)
+        XCTAssertNil(restored.completedPart(expectedBytes: data.count))
+        try FileManager.default.removeItem(at: restored.responseURL)
+        XCTAssertNil(restored.completedPart(expectedBytes: data.count))
     }
 
     func testSplitMangaPublishesLastResumesAtWholePartAndChecksDigest() async throws {

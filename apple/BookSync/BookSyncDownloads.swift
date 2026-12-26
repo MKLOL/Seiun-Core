@@ -146,7 +146,7 @@ public nonisolated final class HttpSyncDownloadCache: @unchecked Sendable {
         return HttpSyncDownloadCache.shared.clean(books: books, olderThan: cutoff, excluding: active)
     }
 
-    public func download(_ request: URLRequest, to destination: URL,
+    public func download(_ request: URLRequest, to destination: URL, expectedPartBytes: Int? = nil,
                   progress: @escaping @Sendable (Int64, Int64) -> Void) async throws -> HttpSyncKvFileFetched? {
         let record = HttpSyncDownloadRecord(request: request, destination: destination)
         let existing = await session.allTasks
@@ -157,6 +157,11 @@ public nonisolated final class HttpSyncDownloadCache: @unchecked Sendable {
             guard pending[running.taskIdentifier] == nil else { throw HttpSyncError("This book is already downloading.") }
             task = running
         } else {
+            // A relaunched process can receive didFinishDownloadingTo before its importer
+            // reattaches. Reuse only an installed immutable part for this exact active request.
+            if let expectedPartBytes, let fetched = record.completedPart(expectedBytes: expectedPartBytes) {
+                return fetched
+            }
             try record.prepare()
             if let data = record.resumeData {
                 task = session.downloadTask(withResumeData: data)
@@ -280,6 +285,14 @@ public nonisolated struct HttpSyncDownloadRecord: Codable, Equatable {
     public var identityURL: URL { destination.appendingPathExtension("request") }
     public var responseURL: URL { destination.appendingPathExtension("response") }
     private var ownsDestination: Bool { (try? String(contentsOf: identityURL, encoding: .utf8)) == identity }
+    func completedPart(expectedBytes: Int) -> HttpSyncKvFileFetched? {
+        guard expectedBytes > 0, ownsDestination,
+              !FileManager.default.fileExists(atPath: resumeURL.path),
+              let values = try? destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize == expectedBytes,
+              let metadata = try? Data(contentsOf: responseURL) else { return nil }
+        return try? JSONDecoder().decode(HttpSyncKvFileFetched.self, from: metadata)
+    }
     public var resumeData: Data? {
         guard ownsDestination else { return nil }
         return try? Data(contentsOf: resumeURL)
