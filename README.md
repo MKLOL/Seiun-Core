@@ -26,6 +26,19 @@ video plays (`inline-readings.json` and `playback.json` in `fixtures/subtitles/`
 The apps own their storage, screens and platform code. The dictionary engine is
 [hoshidicts](https://github.com/Manhhao/hoshidicts), a separate project.
 
+## Book Sync
+
+Seiun for Android, Seiun for iPhone and iPad, and PPSSPP Duo consume this repository at a pinned revision.
+The reader apps call the same Rust request, range and merge rules. Each platform keeps its native scheduling and storage.
+
+- **Android** uses [BookSyncHttp](android/java/moe/sui/booksync/BookSyncHttp.java) for request setup, guarded streams and response validation. Duo uses the Java clients for Sec files, multipart saves, bookmarks, key-value records and signed updates. Large downloads live in a private directory per revision. Only the completed file gets the target name.
+- **Seiun Android** also compiles [android/kotlin](android/kotlin/moe/sui/booksync) with Kotlin serialization and coroutines. The app supplies the Rust bridge, origin policy and atomic checkpoint storage to `BookSyncRuntime`. Archive parts, catalog paging, podcast transfers, statistics exchange and usage sync live here.
+- **iPhone and iPad** use the [Swift client](apple/BookSync) with URLSession, background restoration, split archives, podcasts and statistics. Supply the same background session identifier on relaunch to recover outstanding tasks.
+
+Apps own account selection, consent, token storage, local databases, scheduling and UI. Keep the existing remote keys, hashes and checkpoint formats when changing transports. Anonymous reporting stays behind the app's consent check.
+
+Run `swift test` for the Apple fixtures. On Android, include `tests/book-sync/kotlin` in the host test source set and run the reader's sync tests. For Java use the Duo host suite, which builds [BookSyncHttpTest](tests/book-sync/BookSyncHttpTest.java) against org.json and tests the consumer adapters. The fixtures use fake responses or local servers.
+
 ## Use it
 
 Add the repository as a submodule and pin a commit:

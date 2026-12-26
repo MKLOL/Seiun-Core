@@ -52,8 +52,12 @@ public final class BookSyncFiles {
         } finally { request.disconnect(); }
     }
 
+    public static final class AccessDenied extends IOException {
+        private AccessDenied() { super("Sec requires an administrator's Book Sync token."); }
+    }
+
     private static IOException error(int status) {
-        if (status == 401 || status == 403) return new IOException("Sec requires an administrator's Book Sync token.");
+        if (status == 401 || status == 403) return new AccessDenied();
         return new IOException("Sec returned HTTP " + status + ".");
     }
 
@@ -86,6 +90,17 @@ public final class BookSyncFiles {
                     && local(meta) && validator(meta) != null ? Math.min(size, sizeBytes - 1) : 0;
         } catch (IOException e) {
             return 0;
+        }
+    }
+
+    /** Only remove the staging files for this revision. The published target is never touched. */
+    public static void discardPartial(File target) throws IOException {
+        File folder = target.getParentFile();
+        if (target.exists() || !local(folder)) throw new IOException("The download changed. Refresh the list.");
+        for (String name : new String[] {".part", ".etag"}) {
+            File file = new File(folder, name);
+            if (file.exists() && (!local(file) || !file.isFile() || !file.delete()))
+                throw new IOException("Could not discard this download.");
         }
     }
 
