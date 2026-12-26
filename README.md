@@ -37,6 +37,8 @@ The reader apps call the same Rust request, range and merge rules. Each platform
 
 Apps own account selection, consent, token storage, local databases, scheduling and UI. Keep the existing remote keys, hashes and checkpoint formats when changing transports. Anonymous reporting stays behind the app's consent check.
 
+Deploy the Book Sync server before upgrading Seiun readers. A compatible server returns `Book-Sync-Conditional-Put: 1` on `GET /v1/kv`. Daily and monthly usage logs use `If-None-Match: *` for creation and `If-Match` with the version read for replacement. After HTTP 412, merge the latest history and retry up to two more times. Keep existing event lines byte for byte so a different append order or gzip encoder never creates a second copy. Older servers can ignore the conditions and older clients can still overwrite changes. Upgrade all writers sharing a device ID for conflict protection.
+
 Run `swift test` for the Apple fixtures. On Android, include `tests/book-sync/kotlin` in the host test source set and run the reader's sync tests. For Java use the Duo host suite, which builds [BookSyncHttpTest](tests/book-sync/BookSyncHttpTest.java) against org.json and tests the consumer adapters. The fixtures use fake responses or local servers.
 
 ## Use it

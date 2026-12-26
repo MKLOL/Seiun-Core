@@ -139,7 +139,9 @@ open class UsageExchange(
 
         // 1. Other devices' days and months, and this device's own when the server holds a copy
         //    this install never merged (a reinstall): store or merge what changed.
-        for ((key, meta) in listed) {
+        //    YYYY-MM-DD sorts before YYYY-MM.ndjson.gz. Restore retained days first even
+        //    when a queued listing is out of order, so the month can match undated events.
+        for ((key, meta) in listed.entries.sortedBy { it.key }) {
             val parsed = parseUsageKey(key) ?: continue
             val own = parsed.deviceId == deviceId
             val known = if (own) index.published[key] else index.applied[key]
@@ -153,7 +155,7 @@ open class UsageExchange(
                     pause(key, meta.etag)
                     continue
                 }
-                val days = decodeDays(fetched, parsed)
+                val days = decodeDays(fetched, parsed, own)
                 if (own) {
                     days.forEach { (date, lines) -> mergeOwnDay(date, lines) }
                     mergedOwn = true
@@ -223,23 +225,24 @@ open class UsageExchange(
             // A queued listing can predate a new key, and a local file can have been shortened.
             // Merge the actual target and guard the write with the version of these exact bytes.
             val current = transport.getBounded(key, MAX_GZIP_BYTES)
-            if (current != null) {
-                if (current.etag.isBlank()) throw HttpSyncException("Missing Book Sync ETag for $key.")
-                val restored = decodeDays(current, parsed)
-                restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
-                if (restored.keys.any { date -> days.none { it.date == date } }) {
-                    // A competing monthly snapshot may add entire days. Keep them across retries.
-                    days = ownDays().filter { YearMonth.from(it.date) == parsed.month }
-                    check(days.map { it.date }.containsAll(restored.keys))
-                }
+            val restored = current?.let {
+                if (it.etag.isBlank()) throw HttpSyncException("Missing Book Sync ETag for $key.")
+                decodeDays(it, parsed, own = true)
+            }.orEmpty()
+            restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
+            if (restored.keys.any { date -> days.none { it.date == date } }) {
+                // A competing monthly snapshot may add entire days. Keep them across retries.
+                days = ownDays().filter { YearMonth.from(it.date) == parsed.month }
+                check(days.map { it.date }.containsAll(restored.keys))
             }
             val (stamp, bytes) = snapshotDays(days)
             if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at $key exceeds $MAX_TEXT_BYTES bytes.")
             val body = gzip(bytes)
             if (body.size > MAX_GZIP_BYTES) throw HttpSyncException("Compressed usage at $key exceeds $MAX_GZIP_BYTES bytes.")
+            val covered = current?.takeIf { it.body.contentEquals(body) || sameEvents(restored.values, bytes) }
             currentCoroutineContext().ensureActive()
-            if (current != null && current.body.contentEquals(body)) {
-                return Publication(stamp, current.etag, written = false)
+            if (covered != null) {
+                return Publication(stamp, covered.etag, written = false)
             }
             attempts++
             val written = try {
@@ -255,6 +258,31 @@ open class UsageExchange(
         }
     }
 
+    /**
+     * Installs sharing a device ID append missing records in different orders. Compare whole
+     * NDJSON lines so unknown fields and the number of occurrences of each event still matter.
+     */
+    private fun sameEvents(remoteDays: Collection<String>, snapshot: ByteArray): Boolean {
+        val remote = remoteDays.asSequence().flatMap { it.lineSequence() }.filterNot { it.isBlank() }
+        // Ordinary local appends change the record count. Avoid building another map for them.
+        val count = snapshot.inputStream().bufferedReader().useLines { lines -> lines.count { it.isNotBlank() } }
+        if (count != remote.count()) return false
+        val remaining = remote.groupingBy { it }.eachCountTo(HashMap())
+        snapshot.inputStream().bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.isBlank()) continue
+                if (!remaining.takeCopy(line)) return false
+            }
+        }
+        return remaining.isEmpty()
+    }
+
+    private fun MutableMap<String, Int>.takeCopy(line: String): Boolean {
+        val copies = this[line] ?: return false
+        if (copies == 1) remove(line) else this[line] = copies - 1
+        return true
+    }
+
     /** Both individual keys and their aggregate can describe the same local file. */
     private fun localKeys(deviceId: String, days: List<UsageDay>) = buildSet {
         for (day in days) {
@@ -263,9 +291,9 @@ open class UsageExchange(
         }
     }
 
-    private fun decodeDays(fetched: HttpSyncKvFetched, key: UsageSyncKey): Map<LocalDate, String> {
+    private suspend fun decodeDays(fetched: HttpSyncKvFetched, key: UsageSyncKey, own: Boolean): Map<LocalDate, String> {
         val text = gunzip(fetched.body).decodeToString(throwOnInvalidSequence = true)
-        return if (key.date != null) mapOf(key.date to text) else splitByDay(text, key.month)
+        return if (key.date != null) mapOf(key.date to text) else splitByDay(text, key.month, own)
     }
 
     /** This device's day files as what it sends: each day of the current month, each month before as one. */
@@ -281,17 +309,39 @@ open class UsageExchange(
     }
 
     /** Rebuild the shard's files without letting a misplaced line overwrite a neighboring month. */
-    private fun splitByDay(text: String, month: YearMonth): Map<LocalDate, String> {
+    private suspend fun splitByDay(text: String, month: YearMonth, own: Boolean): Map<LocalDate, String> {
         val first = month.atDay(1)
         val last = month.atEndOfMonth()
         val days = linkedMapOf<LocalDate, StringBuilder>()
+        val undated = mutableMapOf<String, Int>()
+        fun add(date: LocalDate, line: String) {
+            days.getOrPut(date) { StringBuilder() }.append(line).append('\n')
+        }
         for (line in text.lineSequence()) {
             if (line.isBlank()) continue
-            val stamp = runCatching { json.decodeFromString(LineStamp.serializer(), line) }.getOrNull() ?: continue
+            val stamp = runCatching { json.decodeFromString(LineStamp.serializer(), line) }.getOrNull()
+            if (stamp == null) {
+                if (own) undated[line] = (undated[line] ?: 0) + 1
+                continue
+            }
             val zone = usageInstantZone(stamp.timeZone, stamp.utcOffset)
             val date = Instant.ofEpochMilli(stamp.at).atZone(zone).toLocalDate()
             // The event retains its actual local time. Only the cache filename is constrained.
-            days.getOrPut(date.coerceIn(first, last)) { StringBuilder() }.append(line).append('\n')
+            add(date.coerceIn(first, last), line)
+        }
+        if (undated.isNotEmpty()) {
+            // We can rewrite only our own month. Preserve unfamiliar records on their original
+            // days where possible. Only unmatched copies need a stable fallback on the first.
+            for (day in ownDays()) {
+                if (undated.isEmpty()) break
+                if (day.date <= first || day.date > last) continue
+                val bytes = snapshotDays(listOf(day)).second
+                if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at ${day.date} exceeds $MAX_TEXT_BYTES bytes.")
+                bytes.inputStream().bufferedReader().useLines { lines ->
+                    for (line in lines) if (undated.takeCopy(line)) add(day.date, line)
+                }
+            }
+            for ((line, copies) in undated) repeat(copies) { add(first, line) }
         }
         return days.mapValues { it.value.toString() }
     }
