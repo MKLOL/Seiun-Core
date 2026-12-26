@@ -162,6 +162,33 @@ final class BookSyncTests: XCTestCase {
         XCTAssertEqual(keys, ["last"])
     }
 
+    func testOverlappingPagesRejectDuplicateBookmarkKeysBeforeDeliveringAnyMetadata() async throws {
+        let book = HttpSyncKvKeyMeta(key: "sync/maps/books.json", lastModified: "", etag: "books")
+        let bookmark = HttpSyncKvKeyMeta(key: "sync/maps/bookmarks/phone.json", lastModified: "", etag: "before")
+        var changed = bookmark
+        changed.etag = "after"
+        // The server can use the final key of each page as its opaque cursor.
+        let first = HttpSyncKvList(keys: [book], truncated: true, nextCursor: book.key)
+        let second = HttpSyncKvList(keys: [bookmark], truncated: true, nextCursor: bookmark.key)
+        let last = HttpSyncKvList(keys: [changed])
+        var seen = Set<String>()
+        XCTAssertEqual(try first.nextCursor(checking: &seen), book.key)
+        XCTAssertEqual(try second.nextCursor(checking: &seen), bookmark.key)
+        XCTAssertThrowsError(try last.nextCursor(checking: &seen))
+
+        for pages in [[first, second, last], [HttpSyncKvList(keys: [bookmark, bookmark])]] {
+            let store = MemoryBookSync(pages: pages)
+            var delivered: [String] = []
+            do {
+                try await store.listAll(prefix: nil, since: nil) { delivered.append($0.key) }
+                XCTFail("Accepted duplicate bookmark metadata")
+            } catch let error as HttpSyncError {
+                XCTAssertTrue(error.message.contains("duplicate"))
+            }
+            XCTAssertTrue(delivered.isEmpty)
+        }
+    }
+
     func testCompletedPartRequiresExactRequestSizeAndCompletedResponse() throws {
         let dir = try directory(), data = Data("immutable".utf8)
         func record(_ token: String, part: Int = 0) -> HttpSyncDownloadRecord {
@@ -241,6 +268,62 @@ final class BookSyncTests: XCTestCase {
         XCTAssertFalse(unchanged)
         let reads = await store.reads
         XCTAssertEqual(reads, [key])
+    }
+
+    func testStatisticsAndUsageRejectOversizedWritesBeforeReplacingReadableData() async throws {
+        let cases = [
+            (BookSyncStatistics.shardKey(device: "phone", month: "2026-11"), BookSyncStatistics.rowsLimit),
+            (BookSyncStatistics.shardKey(device: "phone", month: "settings"), BookSyncStatistics.settingsLimit),
+            (BookSyncStatistics.legacyKey("book", manga: false), BookSyncStatistics.rowsLimit),
+            (BookSyncStatistics.legacyKey("book", manga: true), BookSyncStatistics.rowsLimit),
+            (BookSyncStatistics.usageKey(device: "phone", period: "2026-11"), BookSyncStatistics.usageLimit),
+            (BookSyncStatistics.usageKey(device: "phone", period: "2026-12-01"), BookSyncStatistics.usageLimit),
+        ]
+        for (key, limit) in cases {
+            let store = MemoryBookSync()
+            func publish(_ body: Data) async throws {
+                if key.hasPrefix(BookSyncStatistics.usagePrefix) {
+                    _ = try await BookSyncStatistics.publishUsage(key, body: body, transport: store)
+                } else {
+                    _ = try await BookSyncStatistics.publish(key, body: body, transport: store)
+                }
+            }
+            let original = Data(repeating: 1, count: limit)
+            try await publish(original)
+            do {
+                try await publish(Data(repeating: 2, count: limit + 1))
+                XCTFail("Published oversized data for \(key)")
+            } catch let error as HttpSyncError {
+                XCTAssertTrue(error.message.contains("size limit"), key)
+            }
+            let writes = await store.writes, stored = await store.objects[key]
+            XCTAssertEqual(writes, [key])
+            XCTAssertEqual(stored, original, key)
+        }
+    }
+
+    @MainActor func testOversizedLegacyMergeKeepsLocalRowsWithoutAcknowledgingAnUpload() async throws {
+        let store = MemoryBookSync(), key = BookSyncStatistics.legacyKey("book", manga: false)
+        // Both inputs fit separately. Only the combined document exceeds the read limit.
+        let remote = String(repeating: "a", count: BookSyncStatistics.rowsLimit / 2)
+        let local = String(repeating: "b", count: BookSyncStatistics.rowsLimit / 2)
+        let original = try JSONEncoder().encode([remote])
+        _ = await store.put(key: key, contentType: "application/json", body: original)
+        var rows = [local]
+        do {
+            _ = try await BookSyncStatistics.exchangeRows(
+                stillExists: { true }, loadState: { [:] }, saveState: { _ in XCTFail("Acknowledged a failed upload") },
+                key: key, transport: store, listing: nil, uploadLocal: true, stillCurrent: { true },
+                load: { rows }, save: { rows = $0 }, merge: { $0 }, mergeConflicts: { local, remote, _ in local + remote },
+                encode: { try JSONEncoder().encode($0) }, decode: { try JSONDecoder().decode([String].self, from: $0) })
+            XCTFail("Uploaded an oversized merge")
+        } catch let error as HttpSyncError {
+            XCTAssertTrue(error.message.contains("size limit"))
+        }
+        XCTAssertTrue(rows == [local, remote])
+        let writes = await store.writes, stored = await store.objects[key]
+        XCTAssertEqual(writes, [key])
+        XCTAssertEqual(stored, original)
     }
 
     func testStatisticsKeysAndAccountBoundaries() throws {

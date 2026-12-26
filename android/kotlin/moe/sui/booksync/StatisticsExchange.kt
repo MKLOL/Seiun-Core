@@ -14,6 +14,17 @@ internal fun mangaStatisticsKey(syncId: String): String = "books/$syncId/manga_s
 /** A day is ~250 bytes, so this allows tens of years of daily reading before a blob is refused. */
 internal const val MAX_STATISTICS_BLOB_BYTES: Int = 4 * 1024 * 1024
 
+/** A merge of two valid histories can exceed what peers can read. Reject it before
+ * replacing the last readable copy or advancing the local publication stamp. */
+internal suspend fun HttpSyncKvTransport.putStatistics(
+    key: String,
+    body: ByteArray,
+    maxBytes: Int = MAX_STATISTICS_BLOB_BYTES,
+): HttpSyncKvWriteResponse {
+    if (body.size > maxBytes) throw StatisticsDataException("Statistics at $key exceed the $maxBytes-byte limit.")
+    return put(key, StatisticsExchange.JSON_CONTENT_TYPE, body)
+}
+
 @Serializable
 data class HttpSyncStatisticsBlob(
     val version: Int = 2,
@@ -260,7 +271,7 @@ internal class StatisticsExchange(
         val remoteEtag: String?
         if (uploaded) {
             val bytes = mergedBody.toByteArray(Charsets.UTF_8)
-            val written = transport.put(key = key, contentType = JSON_CONTENT_TYPE, body = bytes)
+            val written = transport.putStatistics(key, bytes)
             remoteStamp = written.lastModified
             remoteEtag = written.etag
             remoteSize = bytes.size
@@ -289,7 +300,7 @@ internal class StatisticsExchange(
     ): StatisticsSyncOutcome {
         if (local.isEmpty()) return StatisticsSyncOutcome.NONE
         val bytes = localBody.toByteArray(Charsets.UTF_8)
-        val written = transport.put(key = key, contentType = JSON_CONTENT_TYPE, body = bytes)
+        val written = transport.putStatistics(key, bytes)
         updateState(bookRoot) { current ->
             writeState(current, StatisticsSyncStateEntry(
                 localSha256 = localSha, remoteSize = bytes.size,

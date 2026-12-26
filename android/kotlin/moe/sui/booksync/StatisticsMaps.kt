@@ -3,7 +3,6 @@ package moe.sui.booksync
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import moe.sui.booksync.StatisticsExchange.Companion.JSON_CONTENT_TYPE
 
 /**
  * Per-device statistics live under the map prefix. Every installed build (0.11.15+) skips
@@ -208,7 +207,7 @@ internal object StatisticsMaps {
         ).toByteArray(Charsets.UTF_8)
 
     suspend fun publishMonth(transport: HttpSyncKvTransport, deviceId: String, month: String, body: ByteArray) =
-        transport.put(statisticsShardKey(deviceId, month), JSON_CONTENT_TYPE, body)
+        transport.putStatistics(statisticsShardKey(deviceId, month), body)
 
     suspend fun publishPreferences(
         transport: HttpSyncKvTransport,
@@ -216,6 +215,6 @@ internal object StatisticsMaps {
         value: HttpSyncStatisticsPreferences,
     ): Pair<HttpSyncKvWriteResponse, ByteArray> {
         val body = json.encodeToString(HttpSyncStatisticsPreferences.serializer(), value).toByteArray(Charsets.UTF_8)
-        return transport.put(statisticsPreferencesKey(deviceId), JSON_CONTENT_TYPE, body) to body
+        return transport.putStatistics(statisticsPreferencesKey(deviceId), body, MAX_METADATA_BYTES) to body
     }
 }

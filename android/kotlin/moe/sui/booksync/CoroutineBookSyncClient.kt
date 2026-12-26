@@ -8,6 +8,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -54,8 +55,9 @@ data class HttpSyncKvKeyMeta(
 /** Body of a `GET /v1/kv` list response. */
 @Serializable
 data class HttpSyncKvList(
-    val keys: List<HttpSyncKvKeyMeta> = emptyList(),
-    val truncated: Boolean = false,
+    // The server always sends both. Missing fields must never acknowledge an empty or final page.
+    @Required val keys: List<HttpSyncKvKeyMeta> = emptyList(),
+    @Required val truncated: Boolean = false,
     val nextCursor: String? = null,
 )
 
@@ -664,7 +666,15 @@ open class CoroutineBookSyncClient(
         try {
             val (code, raw) = readBody(connection)
             if (code !in 200..299) throw httpFailure(connection, code, raw)
-            json.decodeFromString(HttpSyncKvList.serializer(), raw)
+            val page = json.decodeFromString(HttpSyncKvList.serializer(), raw)
+            // The KV server orders by key and uses the final key as its continuation cursor.
+            if (page.truncated) {
+                val next = page.nextCursor
+                if (next.isNullOrBlank() || page.keys.isEmpty() || (cursor != null && next <= cursor)) {
+                    throw HttpSyncException("Invalid Book Sync listing cursor.")
+                }
+            }
+            page
         } catch (e: HttpSyncException) {
             throw e
         } catch (e: Exception) {

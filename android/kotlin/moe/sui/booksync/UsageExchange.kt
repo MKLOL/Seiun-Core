@@ -159,7 +159,10 @@ open class UsageExchange(
                     index = index.copy(
                         published = index.published + (key to fetched.etag),
                         publishedSha = index.publishedSha + (key to sha256(fetched.body)),
+                        // A replaced server copy may omit lines already present locally.
+                        sentStamps = index.sentStamps - key,
                     )
+                    sent.remove(key)
                 } else {
                     days.forEach { (date, lines) -> storeDeviceDay(parsed.deviceId, date, lines) }
                     index = index.copy(applied = index.applied + (key to fetched.etag))
@@ -176,21 +179,36 @@ open class UsageExchange(
         val pushDue = flush || now() - lastPushAtMillis >= PUSH_INTERVAL_MS
         var pushed = false
         val units = ownUnits(deviceId)
+        val compactedDays = mutableMapOf<String, List<HttpSyncKvKeyMeta>>()
         for (unit in units) {
             if (!unit.finished && !pushDue) continue
             val onServer = listed[unit.key]
             // A server copy this install has not merged yet is never overwritten unread.
             if (onServer != null && index.published[unit.key] != onServer.etag) continue
             if (skipped(unit.key, null)) continue
-            if (index.sentStamps[unit.key] == unit.stamp && (onServer != null || sent[unit.key] != null)) continue
+            // A day can only be removed if it is included in this month's snapshot and the
+            // listed version was merged. Recheck the monthly bytes before retiring any days.
+            val daysToCompact = unit.days.mapNotNull { day ->
+                val key = usageDayKey(deviceId, day.date)
+                if (key == unit.key) return@mapNotNull null
+                listed[key]?.takeIf { index.published[key] == it.etag && !skipped(key, it.etag) }
+            }
+            if (daysToCompact.isEmpty() && index.sentStamps[unit.key] == unit.stamp &&
+                (onServer != null || sent[unit.key] != null)
+            ) continue
             try {
                 val (stamp, bytes) = snapshotDays(unit.days)
+                if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at ${unit.key} exceeds $MAX_TEXT_BYTES bytes.")
                 val body = gzip(bytes)
+                if (body.size > MAX_GZIP_BYTES) throw HttpSyncException("Compressed usage at ${unit.key} exceeds $MAX_GZIP_BYTES bytes.")
                 val sha = sha256(body)
                 val current = (onServer != null && (onServer.etag == "sha256:$sha" || index.publishedSha[unit.key] == sha)) ||
-                    (onServer == null && sent[unit.key] == sha)
+                    (daysToCompact.isEmpty() && onServer == null && sent[unit.key] == sha)
                 if (!current) {
                     val written = transport.put(unit.key, GZIP_CONTENT_TYPE, body)
+                    if (written.key != unit.key || written.size != body.size.toLong() || written.etag.isBlank() ||
+                        (written.etag.startsWith("sha256:") && written.etag != "sha256:$sha")
+                    ) throw HttpSyncException("Book Sync could not verify usage at ${unit.key}.")
                     index = index.copy(
                         published = index.published + (unit.key to written.etag),
                         publishedSha = index.publishedSha + (unit.key to sha),
@@ -200,6 +218,7 @@ open class UsageExchange(
                 }
                 // Recorded only once the server holds it.
                 index = index.copy(sentStamps = index.sentStamps + (unit.key to stamp))
+                if (daysToCompact.isNotEmpty()) compactedDays[unit.key] = daysToCompact
                 failures.remove(unit.key)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -208,21 +227,37 @@ open class UsageExchange(
             }
         }
 
-        // 3. Day keys of a month that is over, once the month's own key holds them: removed.
-        val current = YearMonth.from(today())
-        for ((key, meta) in listed) {
-            val parsed = parseUsageKey(key) ?: continue
-            if (parsed.deviceId != deviceId || parsed.date == null || parsed.month >= current) continue
-            val monthKey = usageMonthKey(deviceId, parsed.month)
-            if (index.published[key] != meta.etag || (monthKey !in listed && sent[monthKey] == null)) continue
-            if (index.sentStamps[monthKey] == null) continue
-            try {
-                transport.delete(key)
-                index = index.copy(published = index.published - key, publishedSha = index.publishedSha - key)
+        // 3. A monthly upload can race a replacement of the month or any individual day.
+        // One fresh listing per compacted month checks both before the unconditional DELETEs.
+        for ((monthKey, days) in compactedDays) {
+            val fresh = try {
+                listBookSyncKeys(transport, monthKey.removeSuffix(USAGE_SUFFIX)) {
+                    HttpSyncException("Invalid usage listing cursor.")
+                }.associate { it.key to it.etag }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                fail(key, meta.etag, errors, error)
+                fail(monthKey, null, errors, error)
+                continue
+            }
+            if (fresh[monthKey] != index.published[monthKey]) continue
+            for (meta in days) {
+                val key = meta.key
+                if (fresh[key] != meta.etag) continue
+                try {
+                    transport.delete(key)
+                    failures.remove(key)
+                    sent.remove(key)
+                    index = index.copy(
+                        published = index.published - key,
+                        publishedSha = index.publishedSha - key,
+                        sentStamps = index.sentStamps - key,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    fail(key, meta.etag, errors, error)
+                }
             }
         }
 

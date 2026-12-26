@@ -108,12 +108,17 @@ public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
     }
 
-    /// An incomplete listing must never be mistaken for a complete inventory. Keep the
-    /// server's cursor opaque, remembering every page so longer cycles also fail.
+    /// Use one empty set per listing. Keys must be unique even on the final page. Tag
+    /// keys and cursors separately because a valid cursor can equal the last key returned.
     public func nextCursor(checking seen: inout Set<String>) throws -> String? {
+        for meta in keys {
+            guard seen.insert("key:" + meta.key).inserted else {
+                throw HttpSyncError("The server returned a duplicate key in its metadata list.")
+            }
+        }
         guard truncated == true else { return nil }
         guard let nextCursor, !nextCursor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              seen.insert(nextCursor).inserted else {
+              seen.insert("cursor:" + nextCursor).inserted else {
             throw HttpSyncError("The server truncated its metadata list without a new cursor.")
         }
         return nextCursor
@@ -223,21 +228,24 @@ public nonisolated extension HttpSyncKvTransport {
         try await downloadToFile(key: key, targetURL: targetURL)
     }
 
-    /// Walk every page of a listing, applying `handle` to each key's metadata.
+    /// Validate the entire listing before callers can apply or acknowledge any of its keys.
     func listAll(
         prefix: String?,
         since: String?,
         limit: Int? = nil,
         handle: (HttpSyncKvKeyMeta) -> Void
     ) async throws {
-        var cursor: String? = nil
+        var cursor: String?
         var seen = Set<String>()
+        var keys: [HttpSyncKvKeyMeta] = []
         repeat {
             try Task.checkCancellation()
             let page = try await list(prefix: prefix, since: since, cursor: cursor, limit: limit)
             cursor = try page.nextCursor(checking: &seen)
-            for meta in page.keys { handle(meta) }
+            keys.append(contentsOf: page.keys)
         } while cursor != nil
+        try Task.checkCancellation()
+        for meta in keys { handle(meta) }
     }
 }
 

@@ -54,9 +54,13 @@ public nonisolated enum BookSyncStatistics {
             .mapValues(listed)
     }
 
-    public static func fetchShard(_ key: String, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvFetched {
+    private static func shardLimit(_ key: String) throws -> Int {
         guard let parsed = parse(key) else { throw HttpSyncError("Invalid statistics key") }
-        let limit = parsed.month == "settings" ? settingsLimit : rowsLimit
+        return parsed.month == "settings" ? settingsLimit : rowsLimit
+    }
+
+    public static func fetchShard(_ key: String, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvFetched {
+        let limit = try shardLimit(key)
         guard let fetched = try await transport.getBounded(key: key, maxBytes: limit) else {
             throw HttpSyncError("Statistics disappeared", skip: true)
         }
@@ -64,7 +68,10 @@ public nonisolated enum BookSyncStatistics {
     }
 
     public static func publish(_ key: String, body: Data, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvWriteResponse {
-        try await transport.put(key: key, contentType: "application/json; charset=utf-8", body: body)
+        // Two readable histories can merge into a document that peers cannot fetch.
+        let limit = key.hasPrefix(prefix) ? try shardLimit(key) : rowsLimit
+        guard body.count <= limit else { throw HttpSyncError("Statistics exceed the size limit") }
+        return try await transport.put(key: key, contentType: "application/json; charset=utf-8", body: body)
     }
 
     /// Do not overwrite an unread month, including one with a failed or missing ETag.
@@ -81,7 +88,8 @@ public nonisolated enum BookSyncStatistics {
     }
 
     public static func publishUsage(_ key: String, body: Data, transport: any HttpSyncKvTransport) async throws -> HttpSyncKvWriteResponse {
-        try await transport.put(key: key, contentType: "application/gzip", body: body)
+        guard body.count <= usageLimit else { throw HttpSyncError("Usage log exceeds the size limit") }
+        return try await transport.put(key: key, contentType: "application/gzip", body: body)
     }
 
     public struct Stamp: Codable, Sendable {
