@@ -17,6 +17,15 @@ import kotlin.coroutines.resumeWithException
 @Serializable
 private data class DownloadCheckpoint(val identity: String, val etag: String, val size: Long)
 
+/** A server can cap an open-ended range. Check the exact advertised interval before appending. */
+private fun HttpURLConnection.validatedEnd(offset: Long, saved: DownloadCheckpoint?): Long? {
+    if (saved == null || offset <= 0) return null
+    val last = getHeaderField("Content-Range")?.substringAfter('-')?.substringBefore('/')?.toLongOrNull()
+        ?: return null
+    if (last < offset || last >= saved.size) return null
+    return (last + 1).takeIf { BookSyncHttp.validRange(this, offset, it, saved.size, saved.etag) }
+}
+
 /** Stable partial files survive connection loss and process death; only validated ranges append. */
 internal suspend fun downloadHttpSyncFile(
     runtime: BookSyncRuntime,
@@ -27,7 +36,8 @@ internal suspend fun downloadHttpSyncFile(
 ): HttpSyncKvFileFetched? {
     val checkpointFile = File(target.path + ".resume")
     val json = Json { ignoreUnknownKeys = true }
-    repeat(3) { attempt ->
+    var failures = 0
+    while (true) {
         currentCoroutineContext().ensureActive()
         val saved = runCatching {
             json.decodeFromString(DownloadCheckpoint.serializer(), checkpointFile.readText())
@@ -47,7 +57,8 @@ internal suspend fun downloadHttpSyncFile(
             }
             activeConnection = connection
             val context = currentCoroutineContext()
-            return suspendCancellableCoroutine { continuation ->
+            var moreRanges = false
+            val fetched = suspendCancellableCoroutine<HttpSyncKvFileFetched?> { continuation ->
                 continuation.invokeOnCancellation { connection.disconnect() }
                 try {
                     context.ensureActive()
@@ -71,12 +82,13 @@ internal suspend fun downloadHttpSyncFile(
                     }
                     val etag = connection.getHeaderField("ETag").orEmpty()
                     val append = code == 206
-                    if (append && (offset == 0L || saved == null ||
-                            !BookSyncHttp.validRange(connection, offset, saved.size, saved.size, saved.etag))) {
-                        target.delete()
-                        checkpointFile.delete()
-                        throw IOException("Invalid partial download response")
-                    }
+                    val end = if (append) {
+                        connection.validatedEnd(offset, saved) ?: run {
+                            target.delete()
+                            checkpointFile.delete()
+                            throw IOException("Invalid partial download response")
+                        }
+                    } else connection.contentLengthLong
                     val total = if (append) checkNotNull(saved).size else connection.contentLengthLong
                     target.parentFile?.mkdirs()
                     // A server may ignore Range or replace the object: 200 always truncates first.
@@ -87,13 +99,14 @@ internal suspend fun downloadHttpSyncFile(
                         val initial = if (append) offset else 0L
                         progress?.invoke(initial, total)
                         connection.inputStream.use { input ->
-                            BookSyncHttp.copy(input, output, total - initial, true, { context.ensureActive() }) {
+                            BookSyncHttp.copy(input, output, end - initial, true, { context.ensureActive() }) {
                                 progress?.invoke(initial + it, total)
                             }
                         }
                         output.fd.sync()
                     }
                     context.ensureActive()
+                    moreRanges = end < total
                     continuation.resume(HttpSyncKvFileFetched(
                         contentType = connection.getHeaderField("Content-Type") ?: "application/octet-stream",
                         lastModified = connection.getHeaderField("Last-Modified").orEmpty(),
@@ -103,15 +116,21 @@ internal suspend fun downloadHttpSyncFile(
                     if (continuation.isActive) continuation.resumeWithException(error)
                 }
             }
+            if (!moreRanges) return fetched
+            // A complete chunk advances the checkpoint without spending a network retry.
+            continue
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: IOException) {
             currentCoroutineContext().ensureActive()
-            if (attempt == 2) throw error
+            if (error is BookSyncHttp.TooLarge) {
+                target.delete()
+                checkpointFile.delete()
+            }
+            if (++failures >= 3) throw error
         } finally {
             activeConnection?.disconnect()
         }
-        delay(500L * (attempt + 1))
+        delay(500L * failures)
     }
-    error("Unreachable")
 }

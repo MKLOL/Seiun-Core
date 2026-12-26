@@ -1,6 +1,7 @@
 package moe.sui.booksync
 
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -8,6 +9,8 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -17,32 +20,41 @@ import org.junit.rules.TemporaryFolder
 class BookSyncTransferTest {
     @get:Rule val temporary = TemporaryFolder()
 
-    @Test fun resumedMangaBeyondTwoGiBUsesLongOffsetsAndOnlyReadsTheTail() = runBlocking {
+    private val runtime = BookSyncRuntime(
+        call = { _: String, _: JsonObject -> error("No bridge needed") },
+        configured = { error("Only loopback is used") },
+        sameOrigin = { _, _ -> false },
+        writeCheckpoint = { target, text -> target.writeText(text) },
+        downloadFailure = { HttpSyncException("Unexpected response", it) },
+    )
+
+    private fun partial(offset: Long, total: Long): File {
         val file = temporary.newFile()
-        val offset = 2_147_483_659L
-        val total = offset + 4
         RandomAccessFile(file, "rw").use { it.setLength(offset) }
         File(file.path + ".resume").writeText(
             """{"identity":"reader","etag":"v1","size":$total}""",
         )
-        val runtime = BookSyncRuntime(
-            call = { _: String, _: JsonObject -> error("No bridge needed") },
-            configured = { error("Only loopback is used") },
-            sameOrigin = { _, _ -> false },
-            writeCheckpoint = { target, text -> target.writeText(text) },
-            downloadFailure = { HttpSyncException("Unexpected response", it) },
-        )
+        return file
+    }
+
+    private suspend fun MockWebServer.resumeFile(file: File, progress: ((Long, Long) -> Unit)? = null) =
+        downloadHttpSyncFile(runtime, file, "reader", openConnection = { configure ->
+            BookSyncHttp.open(url("/archive").toUrl(), "GET", emptyMap(), 3000, 3000).also(configure)
+        }, progress = progress)
+
+    @Test fun resumedMangaBeyondTwoGiBUsesLongOffsetsAndOnlyReadsTheTail() = runBlocking {
+        val offset = 2_147_483_659L
+        val total = offset + 4
+        val file = partial(offset, total)
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(206).setBody("tail")
-                .setHeader("Content-Range", "bytes=$offset-${total - 1}/$total")
+                .setHeader("Content-Range", "bytes $offset-${total - 1}/$total")
                 .setHeader("ETag", "v1"))
             val progress = mutableListOf<Long>()
-            val received = downloadHttpSyncFile(runtime, file, "reader", openConnection = { configure ->
-                BookSyncHttp.open(server.url("/archive").toUrl(), "GET", emptyMap(), 3000, 3000).also(configure)
-            }, progress = { bytes, size ->
+            val received = server.resumeFile(file) { bytes, size ->
                 assertEquals(total, size)
                 progress += bytes
-            })
+            }
             val request = server.takeRequest()
             assertEquals("bytes=$offset-", request.getHeader("Range"))
             assertEquals("v1", request.getHeader("If-Range"))
@@ -54,6 +66,72 @@ class BookSyncTransferTest {
                 it.seek(offset)
                 assertEquals("tail", it.readLine())
             }
+        }
+    }
+
+    @Test(timeout = 10_000) fun cappedRangesAdvanceWithoutDiscardingTheValidatedPrefix() = runBlocking {
+        val file = partial(2, 8).apply { writeText("ab") }
+        MockWebServer().use { server ->
+            for (start in listOf(2, 4, 6)) {
+                val chunk = "abcdefgh".substring(start, start + 2)
+                server.enqueue(MockResponse().setResponseCode(206).setChunkedBody(chunk, 1)
+                    .setHeader("Content-Range", "bytes $start-${start + 1}/8")
+                    .setHeader("ETag", "v1"))
+            }
+            val progress = mutableListOf<Long>()
+            val received = server.resumeFile(file) { bytes, size ->
+                assertEquals(8L, size)
+                progress += bytes
+            }
+            assertEquals("v1", received?.etag)
+            assertEquals("abcdefgh", file.readText())
+            assertEquals(3, server.requestCount)
+            for (offset in listOf(2, 4, 6)) {
+                val request = server.takeRequest()
+                assertEquals("bytes=$offset-", request.getHeader("Range"))
+                assertEquals("v1", request.getHeader("If-Range"))
+            }
+            assertEquals(2L, progress.first())
+            assertEquals(8L, progress.last())
+            assertTrue(progress.zipWithNext().all { (a, b) -> a <= b })
+        }
+    }
+
+    @Test(timeout = 10_000) fun missingOrReplacedValidatorAfterShortChunkForcesAFullRestart() = runBlocking {
+        for (etag in listOf(null, "v2")) {
+            val file = partial(2, 6).apply { writeText("ab") }
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setResponseCode(206).setBody("cd")
+                    .setHeader("Content-Range", "bytes 2-3/6").setHeader("ETag", "v1"))
+                server.enqueue(MockResponse().setResponseCode(206).setBody("XY")
+                    .setHeader("Content-Range", "bytes 4-5/6").apply {
+                        if (etag != null) setHeader("ETag", etag)
+                    })
+                server.enqueue(MockResponse().setBody("UVWXYZ").setHeader("ETag", "v2"))
+                assertEquals("v2", server.resumeFile(file)?.etag)
+                assertEquals("UVWXYZ", file.readText())
+                assertEquals(3, server.requestCount)
+                assertEquals("bytes=2-", server.takeRequest().getHeader("Range"))
+                assertEquals("bytes=4-", server.takeRequest().getHeader("Range"))
+                val restart = server.takeRequest()
+                assertNull(restart.getHeader("Range"))
+                assertNull(restart.getHeader("If-Range"))
+            }
+        }
+    }
+
+    @Test(timeout = 10_000) fun invalidPartialRepliesAreDiscardedAndRetriesStop() = runBlocking {
+        val file = partial(2, 6).apply { writeText("ab") }
+        MockWebServer().use { server ->
+            for (range in listOf("bytes=2-3/6", "bytes 0-1/6", "bytes 0-9223372036854775807/6")) {
+                server.enqueue(MockResponse().setResponseCode(206).setBody("xy")
+                    .setHeader("Content-Range", range).setHeader("ETag", "v1"))
+            }
+            val error = runCatching { server.resumeFile(file) }.exceptionOrNull()
+            assertTrue(error is IOException)
+            assertEquals(3, server.requestCount)
+            assertFalse(file.exists())
+            assertFalse(File(file.path + ".resume").exists())
         }
     }
 
