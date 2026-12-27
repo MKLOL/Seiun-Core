@@ -250,9 +250,16 @@ public nonisolated protocol HttpSyncKvTransport: Sendable {
 
     /// `204` and `404` both succeed silently — the post-condition is "this key is gone."
     func delete(key: String) async throws
+
+    /// Remove only the revision the user reviewed. A missing or changed key is a conflict.
+    func delete(key: String, ifMatch etag: String) async throws
 }
 
 public nonisolated extension HttpSyncKvTransport {
+    func delete(key: String, ifMatch etag: String) async throws {
+        throw HttpSyncError("This transport does not support conditional deletion.")
+    }
+
     /// Transports without conditional writes cannot safely publish merged histories.
     func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) async throws -> HttpSyncKvWriteResponse {
         throw HttpSyncError("This transport does not support conditional writes.")

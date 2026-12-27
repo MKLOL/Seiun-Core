@@ -301,6 +301,37 @@ public nonisolated final class HttpSyncKvClient: HttpSyncKvTransport {
         try ensureSuccess(response: response, data: data)
     }
 
+    public func delete(key: String, ifMatch etag: String) async throws {
+        guard let expected = try HttpSyncKvWriteCondition.matching(etag).etag else {
+            throw HttpSyncError("A revision is required for conditional deletion.")
+        }
+        // Older servers silently ignore If-Match on DELETE. Check support on
+        // this authenticated resource. The atomic comparison happens on DELETE.
+        var request = try makeRequest("delete", ["key": key])
+        var probe = request
+        probe.httpMethod = "HEAD"
+        probe.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await perform(probe)
+        if (response as? HTTPURLResponse)?.statusCode == 404 {
+            throw HttpSyncError("The item was removed on another device.", statusCode: 412)
+        }
+        try ensureSuccess(response: response, data: data)
+        guard let http = response as? HTTPURLResponse,
+              header(http, "X-Book-Sync-Conditional-Delete") == "1" else {
+            throw HttpSyncError("Update the Book Sync server to support conditional deletion.")
+        }
+        try Task.checkCancellation()
+        request.setValue("\"\(expected)\"", forHTTPHeaderField: "If-Match")
+        let (body, result) = try await perform(request)
+        if (result as? HTTPURLResponse)?.statusCode == 404 {
+            throw HttpSyncError("The item was removed on another device.", statusCode: 412)
+        }
+        try ensureSuccess(response: result, data: body)
+        guard (result as? HTTPURLResponse)?.statusCode == 204 else {
+            throw HttpSyncError("The server did not confirm removal.")
+        }
+    }
+
     // MARK: - Multipart upload
 
     private struct MultipartStartResponse: Decodable { let uploadId: String }

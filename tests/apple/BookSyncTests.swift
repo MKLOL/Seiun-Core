@@ -59,6 +59,17 @@ private final class BookSyncProtocol: URLProtocol, @unchecked Sendable {
         var headers = ["ETag": "etag", "Last-Modified": "stamp", "Content-Type": "application/json"]
         var status = 200
         var chunks = ["abcd", "efgh"]
+        if request.httpMethod == "HEAD" {
+            chunks = []
+            if url.lastPathComponent != "legacy" { headers["X-Book-Sync-Conditional-Delete"] = "1" }
+            headers["ETag"] = Self.etag
+        }
+        if request.httpMethod == "DELETE" {
+            XCTAssertTrue(["matching", "changed", "disappeared"].contains(url.lastPathComponent))
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), "\"\(Self.etag)\"")
+            status = url.lastPathComponent == "matching" ? 204 : (url.lastPathComponent == "changed" ? 412 : 404)
+            chunks = []
+        }
         if request.httpMethod == "PUT" {
             let create = url.lastPathComponent == "2026-11-01.ndjson.gz"
             let replace = url.lastPathComponent == "2026-10.ndjson.gz"
@@ -89,6 +100,34 @@ final class BookSyncTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
+    }
+
+    func testConditionalRemovalRequiresServerSupportAndRejectsStaleOrAbsentRevisions() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [BookSyncProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let transport: any HttpSyncKvTransport = HttpSyncKvClient(baseURL: "https://sync.invalid", bearerToken: "fixture", core: { action, options in
+            if action == "sync.error-message" { return "Changed" }
+            XCTAssertEqual(options["action"] as? String, "delete")
+            let url = (options["baseUrl"] as! String) + "/v1/kv/" + (options["key"] as! String)
+            return ["url": url, "method": "DELETE", "headers": ["Authorization": "Bearer fixture"]]
+        }, session: session)
+        let etag = BookSyncProtocol.etag
+        for tag in [etag, "\"\(etag)\""] { try await transport.delete(key: "matching", ifMatch: tag) }
+        for key in ["changed", "absent", "disappeared", "denied", "legacy"] {
+            do {
+                try await transport.delete(key: key, ifMatch: etag)
+                XCTFail("Unexpected deletion of \(key)")
+            } catch let error as HttpSyncError {
+                let expected: Int? = key == "legacy" ? nil : (key == "denied" ? 403 : 412)
+                XCTAssertEqual(error.statusCode, expected)
+            }
+        }
+        do {
+            try await transport.delete(key: "invalid", ifMatch: "*")
+            XCTFail("A wildcard could delete an unknown version")
+        } catch let error as HttpSyncError { XCTAssertNil(error.statusCode) }
     }
 
     func testAuthenticatedBoundedReadsPreserveMissingStatusAndHeaders() async throws {
