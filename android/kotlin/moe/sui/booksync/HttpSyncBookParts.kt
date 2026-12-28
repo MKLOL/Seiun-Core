@@ -131,14 +131,23 @@ internal suspend fun listBookSyncKeys(
     transport: HttpSyncKvTransport,
     prefix: String,
     invalidPagination: () -> HttpSyncException,
-): List<HttpSyncKvKeyMeta> {
+): List<HttpSyncKvKeyMeta> = listBookSyncInventory(transport, prefix, invalidPagination).keys
+
+/** Keep the first page's account snapshot even when the file list spans several pages. */
+internal suspend fun listBookSyncInventory(
+    transport: HttpSyncKvTransport,
+    prefix: String,
+    invalidPagination: () -> HttpSyncException,
+): HttpSyncKvList {
     val keys = mutableListOf<HttpSyncKvKeyMeta>()
     val cursors = mutableSetOf<String>()
     var cursor: String? = null
+    var storage: HttpSyncKvStorage? = null
     do {
         val page = transport.list(prefix = prefix, cursor = cursor, limit = 200)
+        if (cursor == null) storage = page.storage
         keys += page.keys
-        if (!page.truncated) return keys
+        if (!page.truncated) return HttpSyncKvList(keys, storage = storage)
         cursor = page.nextCursor?.takeIf { it.isNotBlank() && cursors.add(it) }
             ?: throw invalidPagination()
     } while (true)

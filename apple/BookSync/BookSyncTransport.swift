@@ -89,16 +89,25 @@ public nonisolated struct HttpSyncKvKeyMeta: Codable, Equatable, Sendable {
 
 /// Response of `GET /v1/kv?prefix=&since=&cursor=&limit=`.
 public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
+    /// Present on the first page of a quota-limited movie's asset listing.
+    /// The catalogue entry lives outside that prefix. A zero-byte entry still occupies a file.
+    public struct Storage: Codable, Equatable, Sendable {
+        public let usedBytes, limitBytes, usedFiles, limitFiles: Int
+        public let entryBytes: Int?
+    }
+
     public var keys: [HttpSyncKvKeyMeta]
     public var truncated: Bool?
     public var nextCursor: String?
+    public var storage: Storage?
 
-    enum CodingKeys: String, CodingKey { case keys, truncated, nextCursor }
+    enum CodingKeys: String, CodingKey { case keys, truncated, nextCursor, storage }
 
-    public init(keys: [HttpSyncKvKeyMeta], truncated: Bool? = false, nextCursor: String? = nil) {
+    public init(keys: [HttpSyncKvKeyMeta], truncated: Bool? = false, nextCursor: String? = nil, storage: Storage? = nil) {
         self.keys = keys
         self.truncated = truncated
         self.nextCursor = nextCursor
+        self.storage = storage
     }
 
     public init(from decoder: Decoder) throws {
@@ -107,6 +116,14 @@ public nonisolated struct HttpSyncKvList: Codable, Equatable, Sendable {
         keys = try c.decode([HttpSyncKvKeyMeta].self, forKey: .keys)
         truncated = try c.decode(Bool.self, forKey: .truncated)
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        if c.contains(.storage) {
+            let value = try c.decode(Storage.self, forKey: .storage)
+            guard value.usedBytes >= 0, value.limitBytes >= 0, value.usedFiles >= 0, value.limitFiles >= 0,
+                  value.entryBytes.map({ value.usedFiles > 0 && (0...value.usedBytes).contains($0) }) ?? true else {
+                throw HttpSyncError("Invalid Book Sync storage information.")
+            }
+            storage = value
+        }
         // KV resumes after the final key. A different cursor silently skips part of
         // the inventory. Check at the wire boundary, before any lane saves state.
         guard truncated == true ? (nextCursor != nil && nextCursor == keys.last?.key) : nextCursor == nil else {
@@ -278,23 +295,26 @@ public nonisolated extension HttpSyncKvTransport {
     }
 
     /// Validate the entire listing before callers can apply or acknowledge any of its keys.
-    func listAll(
+    @discardableResult func listAll(
         prefix: String?,
         since: String?,
         limit: Int? = nil,
         handle: (HttpSyncKvKeyMeta) -> Void
-    ) async throws {
+    ) async throws -> HttpSyncKvList.Storage? {
         var cursor: String?
+        var storage: HttpSyncKvList.Storage?
         var seen = Set<String>()
         var keys: [HttpSyncKvKeyMeta] = []
         repeat {
             try Task.checkCancellation()
             let page = try await list(prefix: prefix, since: since, cursor: cursor, limit: limit)
+            if cursor == nil { storage = page.storage }
             cursor = try page.nextCursor(checking: &seen)
             keys.append(contentsOf: page.keys)
         } while cursor != nil
         try Task.checkCancellation()
         for meta in keys { handle(meta) }
+        return storage
     }
 }
 

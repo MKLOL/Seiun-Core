@@ -233,6 +233,43 @@ final class BookSyncTests: XCTestCase {
         XCTAssertEqual(page, HttpSyncKvList(keys: []))
     }
 
+    func testMalformedVideoStorageIsNeverTreatedAsUnlimited() throws {
+        let values = [
+            "null", "{}", #"{"usedBytes":0,"limitBytes":1,"usedFiles":0}"#,
+            #"{"usedBytes":-1,"limitBytes":1,"usedFiles":0,"limitFiles":1}"#,
+            #"{"usedBytes":0,"limitBytes":-1,"usedFiles":0,"limitFiles":1}"#,
+            #"{"usedBytes":0,"limitBytes":1,"usedFiles":-1,"limitFiles":1}"#,
+            #"{"usedBytes":0,"limitBytes":1,"usedFiles":0,"limitFiles":-1}"#,
+            #"{"usedBytes":5,"limitBytes":7,"usedFiles":1,"limitFiles":1,"entryBytes":-1}"#,
+            #"{"usedBytes":5,"limitBytes":7,"usedFiles":1,"limitFiles":1,"entryBytes":6}"#,
+            #"{"usedBytes":0,"limitBytes":7,"usedFiles":0,"limitFiles":1,"entryBytes":0}"#
+        ]
+        for value in values {
+            let json = #"{"keys":[],"truncated":false,"storage":\#(value)}"#
+            XCTAssertThrowsError(try JSONDecoder().decode(HttpSyncKvList.self, from: Data(json.utf8)), json)
+        }
+    }
+
+    func testVideoStorageSurvivesPaginationAndDistinguishesAnEmptyEntryFromNoEntry() async throws {
+        let first = #"{"keys":[{"key":"one","etag":"a"}],"truncated":true,"nextCursor":"one","storage":{"usedBytes":5,"limitBytes":7,"usedFiles":3,"limitFiles":3,"entryBytes":0}}"#
+        let second = #"{"keys":[{"key":"two","etag":"b"}],"truncated":false}"#
+        let pages = try [first, second].map { try JSONDecoder().decode(HttpSyncKvList.self, from: Data($0.utf8)) }
+        let store = MemoryBookSync(pages: pages)
+        var keys: [String] = []
+        let storage = try await store.listAll(prefix: nil, since: nil) { keys.append($0.key) }
+        XCTAssertEqual(keys, ["one", "two"])
+        XCTAssertEqual(storage?.usedBytes, 5)
+        XCTAssertEqual(storage?.limitBytes, 7)
+        XCTAssertEqual(storage?.usedFiles, 3)
+        XCTAssertEqual(storage?.limitFiles, 3)
+        XCTAssertEqual(storage?.entryBytes, 0)
+        for field in ["", #","entryBytes":null"#] {
+            let json = #"{"keys":[],"truncated":false,"storage":{"usedBytes":9,"limitBytes":7,"usedFiles":1,"limitFiles":3\#(field)}}"#
+            let page = try JSONDecoder().decode(HttpSyncKvList.self, from: Data(json.utf8))
+            XCTAssertNil(try XCTUnwrap(page.storage).entryBytes)
+        }
+    }
+
     func testWireListRejectsSkippedKeysAndMissingValidators() throws {
         let row = #"{"key":"books/c","etag":"v1","lastModified":"stamp"}"#
         let invalid = [

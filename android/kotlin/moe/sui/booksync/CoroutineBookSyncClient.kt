@@ -59,7 +59,23 @@ data class HttpSyncKvList(
     @Required val keys: List<HttpSyncKvKeyMeta> = emptyList(),
     @Required val truncated: Boolean = false,
     val nextCursor: String? = null,
+    val storage: HttpSyncKvStorage? = null,
 )
+
+/** For limited accounts the first page of an episode's file listing includes its index size. */
+@Serializable
+data class HttpSyncKvStorage(
+    val usedBytes: Long,
+    val limitBytes: Long,
+    val usedFiles: Long,
+    val limitFiles: Long,
+    val entryBytes: Long? = null,
+) {
+    init {
+        require(usedBytes >= 0 && limitBytes >= 0 && usedFiles >= 0 && limitFiles >= 0)
+        require(entryBytes == null || entryBytes in 0..usedBytes && usedFiles > 0)
+    }
+}
 
 /** Body of a successful `PUT /v1/kv/{key}` response. */
 @Serializable
