@@ -13,7 +13,7 @@ RULES = {
     "ExpressionAudio": ("{audio}", "audio|word audio|vocab audio|vocabulary audio|pronunciation audio|audio word|sound|音声|単語音声|発音音声"),
     "SelectionText": ("{popup-selection-text}", "selection|selected text"),
     "MainDefinition": ("{glossary-first}", "short definition|primary definition"),
-    "Glossary": ("{glossary}", "definition|definitions|meaning|meanings|english|translation|word meaning|意味|定義|英語|語義"),
+    "Glossary": ("{glossary}", "definition|definitions|meaning|meanings|english|english definition|english definitions|english meaning|english meanings|translation|word meaning|意味|定義|英語|語義"),
     "Sentence": ("{sentence}", "example|example sentence|context|japanese sentence|sentence text|例文|文|文章"),
     "SentenceFurigana": ("{sentence}", ""),
     "SentenceDisplay": ("{sentence}", ""),

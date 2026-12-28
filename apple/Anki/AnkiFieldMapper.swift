@@ -23,7 +23,7 @@ public nonisolated enum AnkiFieldMapper {
         add("ExpressionAudio", "{audio}", "audio|word audio|vocab audio|vocabulary audio|pronunciation audio|audio word|sound|音声|単語音声|発音音声")
         add("SelectionText", "{popup-selection-text}", "selection|selected text")
         add("MainDefinition", "{glossary-first}", "short definition|primary definition")
-        add("Glossary", "{glossary}", "definition|definitions|meaning|meanings|english|translation|word meaning|意味|定義|英語|語義")
+        add("Glossary", "{glossary}", "definition|definitions|meaning|meanings|english|english definition|english definitions|english meaning|english meanings|translation|word meaning|意味|定義|英語|語義")
         add("Sentence", "{sentence}", "example|example sentence|context|japanese sentence|sentence text|例文|文|文章")
         add("SentenceFurigana", "{sentence}", "")
         add("SentenceDisplay", "{sentence}", "")
@@ -59,6 +59,8 @@ public nonisolated enum AnkiFieldMapper {
     public static func automaticMappings(_ modelName: String, fields: [String]) -> [String: String] {
         let result = defaultMappings(modelName, fields: fields)
         guard let first = fields.first, result[first] == "{expression}" else { return [:] }
+        // A second copy of the word or a Lapis flag alone cannot supply an answer.
+        guard fields.count == 1 || result.values.contains(where: { $0 != "{expression}" && $0 != "x" }) else { return [:] }
         return result
     }
 

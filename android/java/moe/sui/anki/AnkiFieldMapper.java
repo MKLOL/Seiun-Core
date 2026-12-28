@@ -36,7 +36,7 @@ public final class AnkiFieldMapper {
         add("ExpressionAudio", "{audio}", "audio|word audio|vocab audio|vocabulary audio|pronunciation audio|audio word|sound|音声|単語音声|発音音声");
         add("SelectionText", "{popup-selection-text}", "selection|selected text");
         add("MainDefinition", "{glossary-first}", "short definition|primary definition");
-        add("Glossary", "{glossary}", "definition|definitions|meaning|meanings|english|translation|word meaning|意味|定義|英語|語義");
+        add("Glossary", "{glossary}", "definition|definitions|meaning|meanings|english|english definition|english definitions|english meaning|english meanings|translation|word meaning|意味|定義|英語|語義");
         add("Sentence", "{sentence}", "example|example sentence|context|japanese sentence|sentence text|例文|文|文章");
         add("SentenceFurigana", "{sentence}", "");
         add("SentenceDisplay", "{sentence}", "");
@@ -79,7 +79,14 @@ public final class AnkiFieldMapper {
     /** Automatic setup must agree with word-based duplicate checking on Anki's first field. */
     public static Map<String, String> automaticMappings(String modelName, List<String> fields) {
         Map<String, String> result = defaultMappings(modelName, fields);
-        if (fields.isEmpty() || !"{expression}".equals(result.get(fields.get(0)))) result.clear();
+        if (!fields.isEmpty() && "{expression}".equals(result.get(fields.get(0)))) {
+            if (fields.size() == 1) return result;
+            // A second copy of the word or a Lapis flag alone cannot supply an answer.
+            for (String value : result.values()) {
+                if (!"{expression}".equals(value) && !"x".equals(value)) return result;
+            }
+        }
+        result.clear();
         return result;
     }
 

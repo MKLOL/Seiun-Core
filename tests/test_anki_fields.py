@@ -96,6 +96,19 @@ class AnkiFields(unittest.TestCase):
         self.check_both(["auto", "Other", "Audio", "Meaning"], ["-", "-"])
         self.check_both(["fill", "Other", "Audio", "Meaning"], ["{audio}", "{glossary}"])
 
+    def test_english_definition_is_an_answer(self):
+        for answer in ["English Definition", "English_Definitions", "English Meaning", "Ｅｎｇｌｉｓｈ-Ｍｅａｎｉｎｇｓ"]:
+            self.check_both(["auto", "Custom", "Word", answer], ["{expression}", "{glossary}"])
+
+    def test_automatic_setup_needs_more_than_the_front_on_multifield_models(self):
+        for fields in [["Word", "My own answer"], ["Front", "English Definition Notes", "Hint"]]:
+            self.check_both(["auto", "Custom", *fields], ["-"] * len(fields))
+            self.check_both(["fill", "Custom", *fields], ["{expression}"] + ["-"] * (len(fields) - 1))
+        self.check_both(["auto", "Custom", "Word"], ["{expression}"])
+        self.check_both(["auto", "Custom", "Word", "Expression"], ["-", "-"])
+        self.check_both(["auto", "Lapis", "Word", "IsWordAndSentenceCard"], ["-", "-"])
+        self.check_both(["auto", "Custom", "Word", "Reading", "Other"], ["{expression}", "{reading}", "-"])
+
 
 if __name__ == "__main__":
     unittest.main()
