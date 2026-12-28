@@ -76,15 +76,23 @@ public final class AnkiFieldMapper {
         return word && definition && sentence;
     }
 
+    /** A word, selection, source label, rank or Lapis flag alone cannot supply an answer. */
+    public static boolean isAnswerTemplate(String value) {
+        if (value == null) return false;
+        switch (value.trim()) {
+            case "": case "x": case "{expression}": case "{popup-selection-text}":
+            case "{document-title}": case "{frequencies}": case "{frequency-harmonic-rank}":
+                return false;
+            default: return true;
+        }
+    }
+
     /** Automatic setup must agree with word-based duplicate checking on Anki's first field. */
     public static Map<String, String> automaticMappings(String modelName, List<String> fields) {
         Map<String, String> result = defaultMappings(modelName, fields);
         if (!fields.isEmpty() && "{expression}".equals(result.get(fields.get(0)))) {
             if (fields.size() == 1) return result;
-            // A second copy of the word or a Lapis flag alone cannot supply an answer.
-            for (String value : result.values()) {
-                if (!"{expression}".equals(value) && !"x".equals(value)) return result;
-            }
+            for (String value : result.values()) if (isAnswerTemplate(value)) return result;
         }
         result.clear();
         return result;

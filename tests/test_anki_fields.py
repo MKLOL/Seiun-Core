@@ -106,6 +106,8 @@ class AnkiFields(unittest.TestCase):
             self.check_both(["fill", "Custom", *fields], ["{expression}"] + ["-"] * (len(fields) - 1))
         self.check_both(["auto", "Custom", "Word"], ["{expression}"])
         self.check_both(["auto", "Custom", "Word", "Expression"], ["-", "-"])
+        for metadata in ["Source", "Selection", "Frequency", "FreqSort"]:
+            self.check_both(["auto", "Custom", "Word", "My Definition", metadata], ["-", "-", "-"])
         self.check_both(["auto", "Lapis", "Word", "IsWordAndSentenceCard"], ["-", "-"])
         self.check_both(["auto", "Custom", "Word", "Reading", "Other"], ["{expression}", "{reading}", "-"])
 

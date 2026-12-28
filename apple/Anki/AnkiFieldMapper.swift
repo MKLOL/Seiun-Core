@@ -55,12 +55,20 @@ public nonisolated enum AnkiFieldMapper {
             Set(fields.compactMap(role)).isSuperset(of: ["Expression", "MainDefinition", "Sentence"])
     }
 
+    /// A word, selection, source label, rank or Lapis flag alone cannot supply an answer.
+    public static func isAnswerTemplate(_ value: String) -> Bool {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "", "x", "{expression}", "{popup-selection-text}", "{document-title}",
+             "{frequencies}", "{frequency-harmonic-rank}": false
+        default: true
+        }
+    }
+
     /// Automatic setup must agree with word-based duplicate checking on Anki's first field.
     public static func automaticMappings(_ modelName: String, fields: [String]) -> [String: String] {
         let result = defaultMappings(modelName, fields: fields)
         guard let first = fields.first, result[first] == "{expression}" else { return [:] }
-        // A second copy of the word or a Lapis flag alone cannot supply an answer.
-        guard fields.count == 1 || result.values.contains(where: { $0 != "{expression}" && $0 != "x" }) else { return [:] }
+        guard fields.count == 1 || result.values.contains(where: isAnswerTemplate) else { return [:] }
         return result
     }
 

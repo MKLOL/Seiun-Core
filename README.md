@@ -30,8 +30,9 @@ The apps own their storage, screens and platform code. The dictionary engine is
 
 Seiun for iOS and Android infer templates from whole field names. A deck name can
 suggest a model for a fresh setup. Automatic setup requires a word in the first field.
-For models with several fields, it also requires a suggestion beyond the word and any
-Lapis flag. Users can still fill recognized fields explicitly or keep their own mappings.
+For models with several fields, it also requires a possible answer. A second copy
+of the word, a selection, a source, a frequency or a Lapis flag alone is insufficient.
+Users can still fill recognized fields explicitly or keep their own mappings.
 PPSSPP Duo uses the same field roles with its own Lapis rendering and media handling.
 Each app owns the settings and decides when to apply a suggestion.
 
