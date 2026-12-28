@@ -55,7 +55,14 @@ public nonisolated enum AnkiFieldMapper {
             Set(fields.compactMap(role)).isSuperset(of: ["Expression", "MainDefinition", "Sentence"])
     }
 
-    /// Only for a fresh selection or an explicit request to fill gaps. Keep Anki's exact spelling.
+    /// Automatic setup must agree with word-based duplicate checking on Anki's first field.
+    public static func automaticMappings(_ modelName: String, fields: [String]) -> [String: String] {
+        let result = defaultMappings(modelName, fields: fields)
+        guard let first = fields.first, result[first] == "{expression}" else { return [:] }
+        return result
+    }
+
+    /// For an explicit request to fill gaps. Keep Anki's exact spelling.
     public static func defaultMappings(_ modelName: String, fields: [String]) -> [String: String] {
         let lapis = isLapis(modelName, fields: fields)
         var result: [String: String] = [:]

@@ -76,7 +76,14 @@ public final class AnkiFieldMapper {
         return word && definition && sentence;
     }
 
-    /** Only for a fresh selection or an explicit request to fill gaps. Keep the original Anki field keys. */
+    /** Automatic setup must agree with word-based duplicate checking on Anki's first field. */
+    public static Map<String, String> automaticMappings(String modelName, List<String> fields) {
+        Map<String, String> result = defaultMappings(modelName, fields);
+        if (fields.isEmpty() || !"{expression}".equals(result.get(fields.get(0)))) result.clear();
+        return result;
+    }
+
+    /** For an explicit request to fill gaps. Keep the original Anki field keys. */
     public static Map<String, String> defaultMappings(String modelName, List<String> fields) {
         boolean lapis = isLapis(modelName, fields);
         Map<String, String> result = new LinkedHashMap<>();
