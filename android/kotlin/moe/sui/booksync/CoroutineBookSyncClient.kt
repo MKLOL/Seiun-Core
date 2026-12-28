@@ -139,6 +139,13 @@ open class HttpSyncException(message: String, val httpCode: Int? = null) : Excep
     /** With status 429: how long the server asked to wait. */
     internal var retryAfterMillis: Long? = null
 
+    /** The request got no answer. A size limit or malformed value also has no [httpCode]. */
+    var connectionLost: Boolean = false
+        internal set
+
+    /** Whether any other request would fail as well: no connection, or the server refused the token. */
+    val stopsEveryRequest: Boolean get() = connectionLost || httpCode == 401
+
     constructor(messageResource: Int) : this("") {
         this.messageResource = messageResource
     }
@@ -334,7 +341,7 @@ open class CoroutineBookSyncClient(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         } finally {
             connection.disconnect()
         }
@@ -400,7 +407,7 @@ open class CoroutineBookSyncClient(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         } finally {
             connection.disconnect()
         }
@@ -434,7 +441,7 @@ open class CoroutineBookSyncClient(
             throw e
         } catch (e: Exception) {
             uploadId?.let { cancelMultipartUploadQuietly(it) }
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         }
     }
 
@@ -625,7 +632,7 @@ open class CoroutineBookSyncClient(
         } catch (e: HttpSyncException) {
             throw e
         } catch (e: Exception) {
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         } finally {
             connection.disconnect()
         }
@@ -650,7 +657,7 @@ open class CoroutineBookSyncClient(
             } catch (error: HttpSyncException) {
                 throw error
             } catch (error: Exception) {
-                throw HttpSyncException(friendlyMessage(error))
+                throw requestFailure(error)
             }
         }.also { requireCurrentAccount() }
 
@@ -696,7 +703,7 @@ open class CoroutineBookSyncClient(
         } catch (e: HttpSyncException) {
             throw e
         } catch (e: Exception) {
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         } finally {
             connection.disconnect()
         }
@@ -734,7 +741,7 @@ open class CoroutineBookSyncClient(
         } catch (e: HttpSyncException) {
             throw e
         } catch (e: Exception) {
-            throw HttpSyncException(friendlyMessage(e))
+            throw requestFailure(e)
         } finally {
             connection.disconnect()
         }
@@ -880,6 +887,10 @@ open class CoroutineBookSyncClient(
      * for an in-app error toast ("Failed to connect to ...example.com/...: connect failed:
      * ENETUNREACH (Network is unreachable)" is not friendly).
      */
+    private fun requestFailure(e: Throwable): HttpSyncException = HttpSyncException(friendlyMessage(e)).also {
+        it.connectionLost = e is IOException && e !is BookSyncHttp.TooLarge
+    }
+
     private fun friendlyMessage(e: Throwable): String {
         val raw = e.message.orEmpty()
         return when (e) {

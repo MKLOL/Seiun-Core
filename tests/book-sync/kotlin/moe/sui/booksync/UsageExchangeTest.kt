@@ -167,4 +167,120 @@ class UsageExchangeTest {
         assertFalse(exchange.needsRun(store, emptyList(), "phone"))
         assertNull(exchange.pendingError)
     }
+
+    /** One install: its own day files, those of other devices and the saved index. */
+    private inner class Install {
+        val own = sortedMapOf<LocalDate, MutableList<String>>()
+        val peers = sortedMapOf<LocalDate, MutableList<String>>()
+        var saved = ""
+        fun exchange() = UsageExchange(
+            ownDays = { own.map { UsageDay(it.key, "${it.key}:${it.value.size}") } },
+            snapshotDays = { days -> days.joinToString("|") { it.stamp } to days.joinToString("") { text(own.getValue(it.date)) }.toByteArray() },
+            mergeOwnDay = { day, text -> merge(own, day, text) },
+            storeDeviceDay = { _, day, text -> merge(peers, day, text) },
+            clearDeviceDays = { peers.clear() },
+            usageInstantZone = { _, _ -> ZoneOffset.UTC },
+            readIndex = { saved }, hasIndex = { saved.isNotEmpty() }, saveIndexText = { saved = it },
+            today = { date },
+            readDeviceDay = { _, day -> peers[day]?.let { text(it).toByteArray() } },
+        )
+        private fun text(lines: List<String>) = lines.joinToString("") { it + "\n" }
+        private fun merge(files: MutableMap<LocalDate, MutableList<String>>, day: LocalDate, text: String) {
+            val file = files.getOrPut(day) { mutableListOf() }
+            val known = file.toMutableList()
+            for (line in text.lines()) if (line.isNotEmpty() && !known.remove(line)) file += line
+        }
+    }
+
+    private class Values(override val cacheIdentity: String, val values: Map<String, String>) : HttpSyncKvTransport {
+        val reads = mutableListOf<String>()
+        var answer: (String) -> Unit = {}
+        override suspend fun get(key: String): HttpSyncKvFetched? {
+            reads += key
+            answer(key)
+            return values[key]?.let { HttpSyncKvFetched(UsageExchange.gzip(it.toByteArray()), "application/gzip", "now", "v1") }
+        }
+        override suspend fun put(key: String, contentType: String, body: ByteArray) = error("unexpected PUT")
+        override suspend fun delete(key: String) = error("unexpected DELETE")
+        override suspend fun list(prefix: String?, since: String?, cursor: String?, limit: Int?) = error("unexpected list")
+        fun listing() = values.keys.map { HttpSyncKvKeyMeta(it, "now", "v1", 1, "application/gzip") }
+    }
+
+    private fun event(day: String, name: String) =
+        """{"at":${LocalDate.parse(day).atTime(12, 0).toInstant(ZoneOffset.UTC).toEpochMilli()},"name":"$name"}"""
+
+    @Test fun anInterruptedAccountSwitchDoesNotHideTheFirstAccountsDevices() = runBlocking {
+        val install = Install()
+        val first = Values("first", mapOf(usageDayKey("tablet", date) to event("2026-11-16", "a")))
+        assertEquals(emptyList<String>(), install.exchange().run(first, first.listing(), "phone", flush = false, retryFailed = false))
+        assertEquals(1, install.peers.size)
+
+        val second = Values("second", mapOf(usageDayKey("other", date) to event("2026-11-16", "b")))
+        second.answer = { throw CancellationException("stopped") }
+        val stopped = install.exchange()
+        assertTrue(runCatching { stopped.run(second, second.listing(), "phone", false, false) }.exceptionOrNull() is CancellationException)
+        assertTrue(install.peers.isEmpty())
+
+        for (exchange in listOf(stopped, install.exchange())) {
+            install.peers.clear()
+            assertTrue(exchange.needsRun(first, first.listing(), "phone"))
+        }
+        install.exchange().run(first, first.listing(), "phone", flush = false, retryFailed = false)
+        assertEquals(listOf(event("2026-11-16", "a")), install.peers[date])
+    }
+
+    @Test fun aStoppedFirstPassContinuesFromItsCheckpoint() = runBlocking {
+        val install = Install()
+        val days = generateSequence(LocalDate.parse("2026-10-01")) { it.plusDays(1) }.take(45).toList()
+        val server = Values("account", days.associate { usageDayKey("tablet", it) to event("$it", "a") })
+        server.answer = { if (server.reads.size == 43) throw CancellationException("stopped") }
+        assertTrue(runCatching { install.exchange().run(server, server.listing(), "phone", false, false) }.isFailure)
+        server.reads.clear()
+        server.answer = {}
+        assertEquals(emptyList<String>(), install.exchange().run(server, server.listing(), "phone", flush = false, retryFailed = false))
+        assertEquals("40 of 42 stored days are not fetched again", 5, server.reads.size)
+        assertEquals(days, install.peers.keys.toList())
+    }
+
+    @Test fun aLostConnectionEndsThePassButADamagedDayDoesNot() = runBlocking {
+        val install = Install()
+        install.own[date] = mutableListOf(event("2026-11-16", "own"))
+        val days = (1..5).map { LocalDate.parse("2026-11-0$it") }
+        val server = Values("account", days.associate { usageDayKey("tablet", it) to event("$it", "a") })
+        server.answer = { throw HttpSyncException("offline").also { it.connectionLost = true } }
+        assertEquals(1, install.exchange().run(server, server.listing(), "phone", flush = true, retryFailed = true).size)
+        assertEquals("neither the other days nor the upload wait for a timeout", 1, server.reads.size)
+
+        server.reads.clear()
+        server.answer = { key -> if (key in server.values) throw HttpSyncException("damaged") }
+        install.own.clear()
+        assertEquals(5, install.exchange().run(server, server.listing(), "phone", flush = true, retryFailed = true).size)
+        assertEquals(5, server.reads.size)
+    }
+
+    @Test fun anEventKeptUnderAnotherDayCountsOnceFromDailyAndMonthlyBackups() = runBlocking {
+        val misplaced = event("2026-10-10", "late")
+        val twice = event("2026-10-09", "twice")
+        val ninth = LocalDate.parse("2026-10-09")
+        val month = "sync/maps/usage/%s/2026-10.ndjson.gz"
+        val total = listOf(misplaced, twice, twice).sorted()
+        for (device in listOf("tablet", "phone")) {
+            val own = device == "phone"
+            val day = usageDayKey(device, ninth) to "$misplaced\n$twice\n$twice\n"
+            val whole = month.format(device) to "$twice\n$misplaced\n$twice\n"
+            // The day usually comes first. After a failed read it can also follow its month.
+            for (order in listOf(listOf(mapOf(day, whole)), listOf(mapOf(whole), mapOf(day, whole)))) {
+                val install = Install()
+                val exchange = install.exchange()
+                for (values in order) {
+                    val server = Values("account", values)
+                    assertEquals(emptyList<String>(), exchange.run(server, server.listing(), "phone", flush = false, retryFailed = false))
+                }
+                val stored = (if (own) install.own else install.peers).values.flatten()
+                assertEquals("$device, ${order.size} passes", total, stored.sorted())
+                val server = Values("account", order.last())
+                assertFalse(exchange.needsRun(server, server.listing(), "phone"))
+            }
+        }
+    }
 }

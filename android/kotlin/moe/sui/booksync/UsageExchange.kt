@@ -69,6 +69,8 @@ open class UsageExchange(
     private val saveIndexText: (String) -> Unit,
     private val now: () -> Long = System::currentTimeMillis,
     private val today: () -> LocalDate = { LocalDate.now() },
+    /** What [storeDeviceDay] keeps for another device's day, or null when there is none. */
+    private val readDeviceDay: suspend (String, LocalDate) -> ByteArray? = { _, _ -> null },
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
@@ -140,6 +142,9 @@ open class UsageExchange(
         val localKeys = localKeys(deviceId, local)
         var mergedOwn = false
         fun skipped(key: String, etag: String?) = !retryFailed && blocked(key, etag)
+        var reads = 0
+        // Without a connection every other key would only wait for its own timeout.
+        var cutOff = false
 
         // 1. Other devices' days and months, and this device's own when the server holds a copy
         //    this install never merged (a reinstall): store or merge what changed.
@@ -151,6 +156,9 @@ open class UsageExchange(
             val known = if (own) index.published[key] else index.applied[key]
             if (known == meta.etag && (!own || key in localKeys)) continue
             if (skipped(key, meta.etag)) continue
+            // A long first pass can be stopped or killed. The next one continues from here.
+            if (reads > 0 && reads % READS_PER_CHECKPOINT == 0) saveIndex(index)
+            reads++
             try {
                 if (meta.size > MAX_GZIP_BYTES) throw HttpSyncException("Usage at $key exceeds $MAX_GZIP_BYTES bytes.")
                 val fetched = transport.getBounded(key, MAX_GZIP_BYTES)
@@ -159,7 +167,8 @@ open class UsageExchange(
                     pause(key, meta.etag)
                     continue
                 }
-                val days = decodeDays(fetched, parsed, own)
+                val month = usageMonthKey(parsed.deviceId, parsed.month)
+                val days = decodeDays(fetched, parsed, own, monthStored = month in (if (own) index.published else index.applied))
                 if (own) {
                     days.forEach { (date, lines) -> mergeOwnDay(date, lines) }
                     // A month without events names no day. Without a local file it is missing on every pass.
@@ -179,6 +188,8 @@ open class UsageExchange(
                 throw cancelled
             } catch (error: Exception) {
                 fail(key, meta.etag, errors, error)
+                cutOff = (error as? HttpSyncException)?.stopsEveryRequest == true
+                if (cutOff) break
             }
         }
 
@@ -187,6 +198,7 @@ open class UsageExchange(
         var pushed = false
         val units = ownUnits(deviceId, if (mergedOwn) ownDays() else local)
         for (unit in units) {
+            if (cutOff) break
             if (!unit.finished && !pushDue) continue
             val onServer = listed[unit.key]
             if (onServer != null && index.published[unit.key] != onServer.etag) continue
@@ -204,6 +216,7 @@ open class UsageExchange(
                 throw cancelled
             } catch (error: Exception) {
                 fail(unit.key, null, errors, error)
+                cutOff = (error as? HttpSyncException)?.stopsEveryRequest == true
             }
         }
 
@@ -233,7 +246,7 @@ open class UsageExchange(
             val current = transport.getBounded(key, MAX_GZIP_BYTES)
             val restored = current?.let {
                 if (it.etag.isBlank()) throw HttpSyncException("Missing Book Sync ETag for $key.")
-                decodeDays(it, parsed, own = true)
+                decodeDays(it, parsed, own = true, monthStored = false)
             }.orEmpty()
             restored.forEach { (date, lines) -> mergeOwnDay(date, lines) }
             if (restored.keys.any { date -> days.none { it.date == date } }) {
@@ -297,11 +310,17 @@ open class UsageExchange(
         }
     }
 
-    private suspend fun decodeDays(fetched: HttpSyncKvFetched, key: UsageSyncKey, own: Boolean): Map<LocalDate, String> {
+    /** [monthStored]: whether this install already filed the month that [key]'s day belongs to. */
+    private suspend fun decodeDays(
+        fetched: HttpSyncKvFetched,
+        key: UsageSyncKey,
+        own: Boolean,
+        monthStored: Boolean,
+    ): Map<LocalDate, String> {
         // A write cut short inside a character damages one line, not the whole day. Read it with the
         // same decoder as the local files, so that the line still counts as the one stored here.
         val text = gunzip(fetched.body).inputStream().bufferedReader().readText()
-        return if (key.date != null) mapOf(key.date to text) else splitByDay(text, key.month, own)
+        return if (key.date != null && !monthStored) mapOf(key.date to text) else fileByDay(text, key, own)
     }
 
     /** This device's day files as what it sends: each day of the current month, each month before as one. */
@@ -316,41 +335,51 @@ open class UsageExchange(
         }
     }
 
-    /** Rebuild the shard's files without letting a misplaced line overwrite a neighboring month. */
-    private suspend fun splitByDay(text: String, month: YearMonth, own: Boolean): Map<LocalDate, String> {
-        val first = month.atDay(1)
-        val last = month.atEndOfMonth()
+    /**
+     * Files a month's lines, or those of a day whose month came first, by day. Daily and monthly
+     * backups overlap, and a writer can have kept an event under a day its clock does not give.
+     * So match copies one for one with the days stored here, and file only the others.
+     */
+    private suspend fun fileByDay(text: String, key: UsageSyncKey, own: Boolean): Map<LocalDate, String> {
+        val first = key.month.atDay(1)
+        val last = key.month.atEndOfMonth()
         val days = linkedMapOf<LocalDate, StringBuilder>()
-        val undated = mutableMapOf<String, Int>()
         fun add(date: LocalDate, line: String) {
             days.getOrPut(date) { StringBuilder() }.append(line).append('\n')
         }
+        val remaining = text.lineSequence().filterNot { it.isBlank() }.groupingBy { it }.eachCountTo(HashMap())
+        val local = if (own) ownDays().associateBy { it.date } else emptyMap()
+        var date = first
+        while (date <= last && remaining.isNotEmpty()) {
+            val bytes = if (own) local[date]?.let { snapshotDays(listOf(it)).second } else readDeviceDay(key.deviceId, date)
+            if (bytes != null) {
+                if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at $date exceeds $MAX_TEXT_BYTES bytes.")
+                bytes.inputStream().bufferedReader().useLines { lines ->
+                    for (line in lines) if (remaining.takeCopy(line)) add(date, line)
+                }
+            }
+            date = date.plusDays(1)
+        }
         for (line in text.lineSequence()) {
-            if (line.isBlank()) continue
+            if (line.isBlank() || !remaining.takeCopy(line)) continue
+            if (key.date != null) {
+                add(key.date, line)
+                continue
+            }
             val stamp = runCatching { json.decodeFromString(LineStamp.serializer(), line) }.getOrNull()
             if (stamp == null) {
-                if (own) undated[line] = (undated[line] ?: 0) + 1
+                // We rewrite only our own month, so only there must unfamiliar records be kept.
+                if (own) add(first, line)
                 continue
             }
             val zone = usageInstantZone(stamp.timeZone, stamp.utcOffset)
-            val date = Instant.ofEpochMilli(stamp.at).atZone(zone).toLocalDate()
-            // The event retains its actual local time. Only the cache filename is constrained.
-            add(date.coerceIn(first, last), line)
+            val day = Instant.ofEpochMilli(stamp.at).atZone(zone).toLocalDate()
+            // The event retains its actual local time. Only the cache filename is constrained,
+            // so that a misplaced line cannot reach a neighboring month's files.
+            add(day.coerceIn(first, last), line)
         }
-        if (undated.isNotEmpty()) {
-            // We can rewrite only our own month. Preserve unfamiliar records on their original
-            // days where possible. Only unmatched copies need a stable fallback on the first.
-            for (day in ownDays()) {
-                if (undated.isEmpty()) break
-                if (day.date <= first || day.date > last) continue
-                val bytes = snapshotDays(listOf(day)).second
-                if (bytes.size > MAX_TEXT_BYTES) throw HttpSyncException("Usage at ${day.date} exceeds $MAX_TEXT_BYTES bytes.")
-                bytes.inputStream().bufferedReader().useLines { lines ->
-                    for (line in lines) if (undated.takeCopy(line)) add(day.date, line)
-                }
-            }
-            for ((line, copies) in undated) repeat(copies) { add(first, line) }
-        }
+        // An own day needs its file even when all its events are kept under other days.
+        if (key.date != null) days.getOrPut(key.date) { StringBuilder() }
         return days.mapValues { it.value.toString() }
     }
 
@@ -380,8 +409,14 @@ open class UsageExchange(
         cached?.takeIf { it.scope == scope }?.let { return it }
         val stored = runCatching { json.decodeFromString(Index.serializer(), readIndex()) }.getOrNull()
         if (stored?.scope == scope) return stored.also { cached = it }
-        // Another account (or server): its devices' days are not this account's.
-        if (stored != null || cached != null) clearDeviceDays()
+        // Another account (or server): its devices' days are not this account's. Forget that they
+        // were applied before removing them. Going back to that account after an interrupted pass
+        // would otherwise find its old index and never fetch them again.
+        if (stored != null || cached != null) {
+            cached = null
+            saveIndexText(json.encodeToString(Index.serializer(), Index()))
+            clearDeviceDays()
+        }
         failures.clear()
         lastPushAtMillis = 0L
         return Index(scope = scope).also { cached = it }
@@ -402,6 +437,7 @@ open class UsageExchange(
         private const val FIRST_RETRY_MS: Long = 30_000L
         private const val MAX_RETRY_MS: Long = 10 * 60_000L
         private const val MAX_WRITE_ATTEMPTS = 3
+        private const val READS_PER_CHECKPOINT = 20
         private const val MAX_GZIP_BYTES: Int = 16 * 1024 * 1024
         private const val MAX_TEXT_BYTES: Int = 64 * 1024 * 1024
         private const val GZIP_CONTENT_TYPE = "application/gzip"
