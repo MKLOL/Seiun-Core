@@ -1,7 +1,7 @@
 import Foundation
 
 /// Field roles and templates are generated from tools/anki-fields.py for Swift and Java.
-public enum AnkiFieldMapper {
+public nonisolated enum AnkiFieldMapper {
     private static func key(_ value: String) -> String {
         value.precomposedStringWithCompatibilityMapping.lowercased().filter {
             !$0.isWhitespace && !"_./·:()-".contains($0)
