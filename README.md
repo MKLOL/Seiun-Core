@@ -26,6 +26,17 @@ video plays (`inline-readings.json` and `playback.json` in `fixtures/subtitles/`
 The apps own their storage, screens and platform code. The dictionary engine is
 [hoshidicts](https://github.com/Manhhao/hoshidicts), a separate project.
 
+## Anki field suggestions
+
+Seiun for iOS and Android infer templates from whole field names. A deck name can
+suggest a model for a fresh setup. Only a word-first model can activate automatically.
+PPSSPP Duo uses the same field roles with its own Lapis rendering and media handling.
+Each app owns the settings and decides when to apply a suggestion.
+
+Edit the shared aliases in [tools/anki-fields.py](tools/anki-fields.py) and run
+`python3 tools/anki-fields.py` to update both native tables. With Swift and a JDK on
+your path, run `python3 tests/test_anki_fields.py` to check both clients against the same cases.
+
 ## Book Sync
 
 Seiun for Android, Seiun for iPhone and iPad, and PPSSPP Duo consume this repository at a pinned revision.
