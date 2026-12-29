@@ -229,6 +229,19 @@ class UsageExchangeTest {
         assertEquals(listOf(event("2026-11-16", "a")), install.peers[date])
     }
 
+    @Test fun aFirstPassKilledBeforeItsCheckpointLeavesNothingForTheNextAccount() = runBlocking {
+        val install = Install()
+        val days = (1..5).map { LocalDate.parse("2026-11-0$it") }
+        val first = Values("first", days.associate { usageDayKey("tablet", it) to event("$it", "a") })
+        first.answer = { if (first.reads.size == 4) throw CancellationException("killed") }
+        assertTrue(runCatching { install.exchange().run(first, first.listing(), "phone", false, false) }.isFailure)
+        assertEquals(3, install.peers.size)
+
+        val second = Values("second", mapOf(usageDayKey("other", date) to event("2026-11-16", "b")))
+        assertEquals(emptyList<String>(), install.exchange().run(second, second.listing(), "phone", flush = false, retryFailed = false))
+        assertEquals(mapOf(date to listOf(event("2026-11-16", "b"))), install.peers)
+    }
+
     @Test fun aStoppedFirstPassContinuesFromItsCheckpoint() = runBlocking {
         val install = Install()
         val days = generateSequence(LocalDate.parse("2026-10-01")) { it.plusDays(1) }.take(45).toList()

@@ -5,6 +5,9 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertArrayEquals
@@ -41,6 +44,33 @@ class BookSyncTransferTest {
         downloadHttpSyncFile(runtime, file, "reader", openConnection = { configure ->
             BookSyncHttp.open(url("/archive").toUrl(), "GET", emptyMap(), 3000, 3000).also(configure)
         }, progress = progress)
+
+    /** The address of a server that was just shut down refuses the connection, as when it is offline. */
+    @Test(timeout = 20_000) fun everyRequestThatCannotConnectSaysThatTheConnectionIsLost() = runBlocking {
+        val address = MockWebServer().run { start(); url("/kv").toString().also { shutdown() } }
+        val client = CoroutineBookSyncClient(
+            BookSyncRuntime(
+                call = { _, _ -> buildJsonObject {
+                    put("url", address)
+                    put("method", "GET")
+                    putJsonObject("headers") {}
+                    put("body", null as String?)
+                } },
+                configured = java.net.URI::create, sameOrigin = { _, _ -> true },
+                writeCheckpoint = { _, _ -> }, downloadFailure = { HttpSyncException("Unexpected response", it) },
+            ),
+            address, "reader",
+        )
+        val requests = mapOf<String, suspend () -> Any?>(
+            "get" to { client.get("key") }, "getBounded" to { client.getBounded("key", 10) },
+            "getRange" to { client.getRange("key", 0, 10) }, "list" to { client.list() },
+            "downloadToFile" to { client.downloadToFile("key", temporary.newFile()) },
+        )
+        for ((name, request) in requests) {
+            val error = runCatching { request() }.exceptionOrNull()
+            assertTrue("$name: $error", (error as? HttpSyncException)?.stopsEveryRequest == true)
+        }
+    }
 
     @Test fun resumedMangaBeyondTwoGiBUsesLongOffsetsAndOnlyReadsTheTail() = runBlocking {
         val offset = 2_147_483_659L

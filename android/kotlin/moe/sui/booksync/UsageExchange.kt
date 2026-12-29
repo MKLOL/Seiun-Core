@@ -411,12 +411,13 @@ open class UsageExchange(
         if (stored?.scope == scope) return stored.also { cached = it }
         // Another account (or server): its devices' days are not this account's. Forget that they
         // were applied before removing them. Going back to that account after an interrupted pass
-        // would otherwise find its old index and never fetch them again.
+        // would otherwise find its old index and never fetch them again. A first pass that was killed
+        // before its first checkpoint also leaves days, and no index to tell whose they are.
         if (stored != null || cached != null) {
             cached = null
             saveIndexText(json.encodeToString(Index.serializer(), Index()))
-            clearDeviceDays()
         }
+        clearDeviceDays()
         failures.clear()
         lastPushAtMillis = 0L
         return Index(scope = scope).also { cached = it }

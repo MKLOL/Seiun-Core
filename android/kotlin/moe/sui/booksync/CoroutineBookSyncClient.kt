@@ -598,7 +598,7 @@ open class CoroutineBookSyncClient(
     }
 
     private suspend fun getWithLimit(key: String, maxBytes: Int?): HttpSyncKvFetched? = attempts {
-        val connection = openGet(makeRequest("get") { put("key", key) })
+        val connection = connectGet(makeRequest("get") { put("key", key) })
         try {
             val code = connection.responseCode
             if (code == 404) return@attempts null
@@ -664,7 +664,7 @@ open class CoroutineBookSyncClient(
     override suspend fun getRange(key: String, start: Long?, length: Int): HttpSyncKvRange? = attempts {
         require(length > 0) { "Range length must be positive." }
         require(start == null || start >= 0) { "Range start must not be negative." }
-        val connection = openGet(makeRequest("range") {
+        val connection = connectGet(makeRequest("range") {
             put("key", key)
             put("start", start)
             put("length", length)
@@ -715,7 +715,7 @@ open class CoroutineBookSyncClient(
         cursor: String?,
         limit: Int?,
     ): HttpSyncKvList = attempts {
-        val connection = openGet(makeRequest("list") {
+        val connection = connectGet(makeRequest("list") {
             put("prefix", prefix)
             put("since", since)
             put("cursor", cursor)
@@ -819,6 +819,20 @@ open class CoroutineBookSyncClient(
             connection.disconnect()
         }
         throw HttpSyncException("Too many sync redirects")
+    }
+
+    /**
+     * [openGet] for a caller that does not try again. It waits for the answer's status itself, so a
+     * server that cannot be reached fails here and not where the answer is read.
+     */
+    private suspend fun connectGet(request: Request): HttpURLConnection = try {
+        openGet(request)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: HttpSyncException) {
+        throw error
+    } catch (error: Exception) {
+        throw requestFailure(error)
     }
 
     /**
