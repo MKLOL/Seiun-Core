@@ -27,13 +27,19 @@ nonisolated final class PrivateLibraryRequestDelegate: NSObject, URLSessionTaskD
 /// 150 ms keeps the app below 400 requests/minute, leaving room for an occasional browser request
 /// or an in-flight reader push. This is deliberately process-wide: per-client gates would still
 /// race when a manual sync and a page-turn push overlap.
+///
+/// The times are on a clock that only runs forward. On the wall clock, a phone set back by an hour
+/// in the middle of a sync held every request for that hour.
 private actor HttpSyncRequestGate {
-    private let minimumInterval: TimeInterval
-    private var nextRequestAt = Date.distantPast
-    private var blockedUntil = Date.distantPast
+    private let clock = ContinuousClock()
+    private let minimumInterval: Duration
+    private var nextRequestAt: ContinuousClock.Instant
+    private var blockedUntil: ContinuousClock.Instant
 
-    init(minimumInterval: TimeInterval) {
+    init(minimumInterval: Duration) {
         self.minimumInterval = minimumInterval
+        nextRequestAt = clock.now
+        blockedUntil = clock.now
     }
 
     func wait() async throws {
@@ -41,21 +47,20 @@ private actor HttpSyncRequestGate {
         // sleep would let several concurrent callers wake together and burst past the server cap.
         repeat {
             try Task.checkCancellation()
-            let now = Date()
+            let now = clock.now
             let scheduledAt = max(now, nextRequestAt, blockedUntil)
-            nextRequestAt = scheduledAt.addingTimeInterval(minimumInterval)
-            let delay = scheduledAt.timeIntervalSince(now)
-            if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+            nextRequestAt = scheduledAt.advanced(by: minimumInterval)
+            if scheduledAt > now { try await Task.sleep(until: scheduledAt, clock: clock) }
             // A different lane may have received a 429 while we were waiting.
-        } while Date() < blockedUntil
+        } while clock.now < blockedUntil
     }
 
     /// Applies a server-requested cooldown to every sync caller, not just the request that saw the
     /// 429. Existing future reservations are moved behind the same deadline.
     func imposeCooldown(seconds: TimeInterval) {
-        let deadline = Date().addingTimeInterval(seconds)
-        if deadline > blockedUntil { blockedUntil = deadline }
-        if deadline > nextRequestAt { nextRequestAt = deadline }
+        let deadline = clock.now.advanced(by: .seconds(seconds))
+        blockedUntil = max(blockedUntil, deadline)
+        nextRequestAt = max(nextRequestAt, deadline)
     }
 }
 
@@ -78,7 +83,7 @@ public nonisolated final class HttpSyncKvClient: HttpSyncKvTransport {
     private let onTransfer: @Sendable (HttpSyncTransferSample) -> Void
 
     private static let jsonDecoder = JSONDecoder()
-    private static let requestGate = HttpSyncRequestGate(minimumInterval: 0.150)
+    private static let requestGate = HttpSyncRequestGate(minimumInterval: .milliseconds(150))
     private static let maxRateLimitRetries = 5
     /// Requests carry their own credentials. Reuse connections across the foreground lanes.
     private static let foregroundSession: URLSession = {
