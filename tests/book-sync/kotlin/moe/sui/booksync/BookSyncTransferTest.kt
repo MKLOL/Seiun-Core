@@ -21,6 +21,19 @@ import org.junit.rules.TemporaryFolder
 
 /** Local HTTP and sparse files only. No device, account or external server is needed. */
 class BookSyncTransferTest {
+    @Test
+    fun hostedDomainUpgradeRetainsLibraryIdentityAndMovesReports() {
+        val old = "https://dragos.games/api/book_sync"
+        val current = "https://seiun.moe/api/book_sync"
+        val expected = httpSyncCacheIdentity(old, "fixture")
+        assertEquals(expected, httpSyncCacheIdentity(current, "fixture"))
+        assertEquals(expected, httpSyncCacheIdentity("$current/", "fixture"))
+        assertFalse(expected == httpSyncCacheIdentity(current, "other"))
+        assertFalse(expected == httpSyncCacheIdentity("$current/other", "fixture"))
+        assertFalse(expected == httpSyncCacheIdentity("https://seiun.moe.example/api/book_sync", "fixture"))
+        assertEquals("$current/v1/stats", ANONYMOUS_STATS_ENDPOINT)
+    }
+
     @get:Rule val temporary = TemporaryFolder()
 
     private val runtime = BookSyncRuntime(

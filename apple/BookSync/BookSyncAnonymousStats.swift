@@ -5,7 +5,7 @@ import Foundation
 
 /// An isolated, credential-free JSON POST. Redirects cannot forward a report elsewhere.
 public nonisolated enum AnonymousStatsTransport {
-    public static let endpoint = URL(string: "https://dragos.games/api/book_sync/v1/stats")!
+    public static let endpoint = URL(string: HttpSyncConfig.hostedBaseURL + "/v1/stats")!
     public static func handled(_ status: Int?) -> Bool {
         status.map { (200...499).contains($0) && $0 != 408 && $0 != 429 } ?? false
     }

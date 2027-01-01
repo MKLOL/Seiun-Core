@@ -74,8 +74,18 @@ import Foundation
         guard tasks[pair.key] == nil else { return }
         enqueue(try PodcastAPI.request(config: config, suffix: "/\(episode)/\(pair.part.suffix)"), pair: pair)
     }
+    /// iOS may restore a task created before the move. Only its exact original podcast
+    /// route is eligible for a retry or follow-up download on the shared service.
+    nonisolated static func currentRequest(_ original: URLRequest, pair: PodcastDownloadReference) -> URLRequest {
+        let path = "/v1/podcasts/\(pair.id)/\(pair.part.suffix)"
+        guard original.url?.absoluteString == HttpSyncConfig.legacyHostedBaseURL + path,
+              let url = URL(string: HttpSyncConfig.hostedBaseURL + path) else { return original }
+        var request = original
+        request.url = url
+        return request
+    }
     private func enqueue(_ request: URLRequest, pair: PodcastDownloadReference, delay: TimeInterval = 0) {
-        var request = request
+        var request = Self.currentRequest(request, pair: pair)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let task = session.downloadTask(with: request)
         task.taskDescription = pair.description

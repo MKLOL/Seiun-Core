@@ -95,6 +95,42 @@ private final class BookSyncProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class BookSyncTests: XCTestCase {
+    func testRestoredPodcastRequestsMoveOnlyTheExactOfficialRoute() throws {
+        let id = String(repeating: "b", count: 64)
+        for part in [PodcastDownloadPart.lesson, .transcript, .original] {
+            let pair = PodcastDownloadReference(account: String(repeating: "a", count: 64), id: id, part: part)
+            let path = "/v1/podcasts/\(id)/\(part.suffix)"
+            let old = "https://dragos.games/api/book_sync" + path
+            var request = URLRequest(url: try XCTUnwrap(URL(string: old)))
+            request.setValue("fixture", forHTTPHeaderField: "Authorization")
+            let retry = BookSyncPodcastDownloads.currentRequest(request, pair: pair)
+            XCTAssertEqual(retry.url?.absoluteString, "https://seiun.moe/api/book_sync" + path)
+            XCTAssertEqual(retry.value(forHTTPHeaderField: "Authorization"), "fixture")
+            for custom in [old + "?key=value", "https://example.org/api/book_sync" + path, old + "/other"] {
+                request.url = URL(string: custom)
+                XCTAssertEqual(BookSyncPodcastDownloads.currentRequest(request, pair: pair).url, request.url)
+            }
+        }
+    }
+
+    func testHostedDomainUpgradeKeepsLocalLibraryButMovesRequests() {
+        let old = "https://dragos.games/api/book_sync"
+        let current = "https://seiun.moe/api/book_sync"
+        let token = "fixture"
+        let original = SHA256.hash(data: Data((old + "\n" + token).utf8)).map { String(format: "%02x", $0) }.joined()
+        let config = HttpSyncConfig(baseURL: current, token: token)
+        XCTAssertEqual(config.baseURL, current)
+        XCTAssertEqual(config.account, original)
+        XCTAssertEqual(PodcastRules.account(baseURL: current, token: token), original)
+        XCTAssertEqual(HttpSyncConfig(baseURL: old, token: token).account, original)
+        XCTAssertNotEqual(HttpSyncConfig(baseURL: current, token: "other").account, original)
+        for other in ["http://seiun.moe/api/book_sync", "https://seiun.moe.example/api/book_sync",
+                      current + "/other", "https://seiun.moe:8443/api/book_sync"] {
+            XCTAssertNotEqual(HttpSyncConfig(baseURL: other, token: token).account, original)
+        }
+        XCTAssertEqual(AnonymousStatsTransport.endpoint.absoluteString, current + "/v1/stats")
+    }
+
     private func directory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)

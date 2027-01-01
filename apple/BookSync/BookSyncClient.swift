@@ -67,7 +67,7 @@ private actor HttpSyncRequestGate {
 // MARK: - URLSession client
 
 /// Concrete transport over the v2 KV REST API using `URLSession` async/await (no third-party
-/// dependency). `baseURL` is the server's mount point — e.g. `https://dragos.games/api/book_sync`
+/// dependency). `baseURL` is the server's mount point — e.g. `https://seiun.moe/api/book_sync`
 /// — and the `/v1/kv...` paths are appended.
 public nonisolated final class HttpSyncKvClient: HttpSyncKvTransport {
     private let baseURL: String

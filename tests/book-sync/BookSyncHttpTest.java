@@ -206,7 +206,7 @@ public final class BookSyncHttpTest {
         URL.setURLStreamHandlerFactory(protocol -> !"https".equals(protocol) ? null : new URLStreamHandler() {
             @Override protected URLConnection openConnection(URL url) {
                 Response response = responses.remove();
-                check(url.toString().equals("https://dragos.games/api/book_sync/v1/" + response.expected));
+                check(url.toString().equals("https://seiun.moe/api/book_sync/v1/" + response.expected));
                 return response;
             }
         });

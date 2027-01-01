@@ -23,7 +23,7 @@ import java.util.TimeZone;
 
 /** Worker-thread Book Sync v1 operations. The application chooses how to present HTTP failures. */
 public final class BookSyncClient {
-    private static final String API = "https://dragos.games/api/book_sync/v1/";
+    private static final String API = "https://seiun.moe/api/book_sync/v1/";
     static final int MAX_METADATA = 256 * 1024;
     private final String token, userAgent;
     private final Errors errors;

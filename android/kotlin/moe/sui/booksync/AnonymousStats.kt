@@ -14,7 +14,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** The fixed, unauthenticated endpoint is separate from every configured Book Sync account. */
-internal const val ANONYMOUS_STATS_ENDPOINT = "https://dragos.games/api/book_sync/v1/stats"
+internal const val ANONYMOUS_STATS_ENDPOINT = "$HOSTED_BOOK_SYNC_BASE_URL/v1/stats"
 
 internal fun anonymousReportHandled(status: Int?): Boolean =
     status != null && status in 200..499 && status != 408 && status != 429

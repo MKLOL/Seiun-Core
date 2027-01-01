@@ -15,8 +15,17 @@ public nonisolated struct HttpSyncConfig: Sendable, Equatable {
         self.baseURL = baseURL; self.token = token; self.generation = generation
     }
     public var isConfigured: Bool { !baseURL.isEmpty && !token.isEmpty && Self.isSecureBaseURL(baseURL) }
+    public static let hostedBaseURL = "https://seiun.moe/api/book_sync"
+    public static let legacyHostedBaseURL = "https://dragos.games/api/book_sync"
+
+    /// Keep the pre-domain-change namespace for stored catalogues, pending mutations and media.
+    /// Never build network requests from this key. Other servers retain their own namespaces.
+    public var storageBaseURL: String {
+        Self.normalizeBaseURL(baseURL) == Self.hostedBaseURL ? Self.legacyHostedBaseURL : baseURL
+    }
+
     /// Names the library in files on this device without storing its token.
-    public var account: String { SHA256.hash(data: Data((baseURL + "\n" + token).utf8)).map { String(format: "%02x", $0) }.joined() }
+    public var account: String { SHA256.hash(data: Data((storageBaseURL + "\n" + token).utf8)).map { String(format: "%02x", $0) }.joined() }
 
     public static func normalizeBaseURL(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)

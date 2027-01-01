@@ -269,10 +269,17 @@ interface HttpSyncKvTransport {
 
 // ----- HttpURLConnection client ----------------------------------------------------------
 
-internal fun httpSyncCacheIdentity(baseUrl: String, bearerToken: String): String =
-    java.security.MessageDigest.getInstance("SHA-256")
-        .digest((baseUrl.trimEnd('/') + "\n" + bearerToken).toByteArray(Charsets.UTF_8))
+internal const val HOSTED_BOOK_SYNC_BASE_URL = "https://seiun.moe/api/book_sync"
+internal const val LEGACY_BOOK_SYNC_BASE_URL = "https://dragos.games/api/book_sync"
+
+internal fun httpSyncCacheIdentity(baseUrl: String, bearerToken: String): String {
+    // Both hosts serve the same library. Never use the local namespace to build a request.
+    val endpoint = baseUrl.trimEnd('/')
+    val storageBase = if (endpoint == HOSTED_BOOK_SYNC_BASE_URL) LEGACY_BOOK_SYNC_BASE_URL else endpoint
+    return java.security.MessageDigest.getInstance("SHA-256")
+        .digest((storageBase + "\n" + bearerToken).toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
+}
 
 /** Coroutine adapter over the Rust request rules and the shared Android HTTP transport. */
 open class CoroutineBookSyncClient(
