@@ -4,7 +4,6 @@ import { FSRS7Model, FSRS7_DEFAULT_WEIGHTS } from 'ts-fsrs/models/fsrs-7'
 import { withFuzzing } from 'ts-fsrs/middlewares'
 
 const DAY = 86_400_000
-const MINUTE = 60_000
 const NEW = 0, LEARNING = 1, REVIEW = 2, RELEARNING = 3
 const AGAIN = 1, HARD = 2, GOOD = 3, EASY = 4
 const defaultModel = FSRS7Model.create({config: {weights: FSRS7_DEFAULT_WEIGHTS}})
@@ -117,7 +116,23 @@ function learningStep(card, rating, steps) {
   return {step: 0, minutes}
 }
 
-function stepDue(now, minutes, rollover) {
+// Anki uses compact, rounded intervals on the answer buttons. A '<' means
+// the card can appear early if the rest of the queue runs out.
+export function intervalLabel(seconds,learnAheadSecs=1200) {
+  if(seconds<3600)return (seconds<learnAheadSecs?'<':'')+(seconds<60?seconds+'s':Math.round(seconds/60)+'m')
+  const oneDecimal=x=>Math.round(x*10)/10
+  if(seconds<86400)return (seconds<learnAheadSecs?'<':'')+oneDecimal(seconds/3600)+'h'
+  const days=seconds/86400
+  if(days<365/12)return Math.round(days)+'d'
+  return days<365?oneDecimal(days*12/365)+'mo':oneDecimal(days/365)+'y'
+}
+
+export function retrievability(card,now,options) {
+  if(!validMemory(card.memory)||!Number.isSafeInteger(card.lastReview))return 0
+  return modelFor(options).forgettingCurve(card.memory,Math.max(0,now-card.lastReview)/DAY)
+}
+
+function stepDue(now, minutes, rollover, learnAheadSecs) {
   const seconds = Math.max(1, Math.floor(minutes * 60))
   const due = now + seconds * 1000
   if (due >= studyDayStart(now, rollover, 1)) {
@@ -126,12 +141,9 @@ function stepDue(now, minutes, rollover) {
     const current = new Date(studyDayStart(now, rollover))
     const ordinal = d => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / DAY
     const days = ordinal(day) - ordinal(current)
-    return {due: start, interval: days, label: days + 'd'}
+    return {due: start, interval: days, interday:true, label:intervalLabel(days*86400)}
   }
-  const label = seconds < 60 ? seconds + 's' : seconds < 3600
-    ? (seconds / 60).toFixed(1).replace(/\.0$/, '') + 'm'
-    : (seconds / 3600).toFixed(1).replace(/\.0$/, '') + 'h'
-  return {due, interval: seconds * 1000 / DAY, label}
+  return {due, interval: seconds * 1000 / DAY, interday:false, label:intervalLabel(seconds,learnAheadSecs)}
 }
 
 /**
@@ -167,9 +179,9 @@ export function preview(card, nowMs, options = {}) {
     const lapse = card.state === REVIEW && rating === AGAIN
     const next = {...card, memory, lastReview: nowMs, reps, lapses: (card.lapses ?? 0) + Number(lapse)}
     if (learning) {
-      const {due, interval, label} = stepDue(nowMs, learning.minutes, rollover)
+      const {due, interval, label, interday} = stepDue(nowMs, learning.minutes, rollover, options.learnAheadSecs)
       const state = relearn ? RELEARNING : LEARNING
-      return {card: {...next, due, interval, state, step: learning.step}, label}
+      return {card: {...next, due, interval, state, interday, step: learning.step}, label}
     }
     // Fuzz spreads cohorts over neighboring days without changing memory or
     // making repeated previews unstable. Keep passing buttons ordered up to the cap.
@@ -178,6 +190,6 @@ export function preview(card, nowMs, options = {}) {
     const interval = Math.min(maxInterval, Math.max(1, days, priorReviewInterval + 1))
     if (rating !== AGAIN) priorReviewInterval = interval
     const due = studyDayStart(nowMs, rollover, interval)
-    return {card: {...next, due, interval, state: REVIEW, step: 0}, label: interval + 'd'}
+    return {card: {...next, due, interval, state: REVIEW, interday:false, step: 0}, label: intervalLabel(interval*86400)}
   })
 }

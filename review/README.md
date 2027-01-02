@@ -15,11 +15,20 @@ npm ci
 npm test
 npm run build
 node test/browser.mjs
+node test/playback.mjs
 python3 -m unittest discover -s test
 (cd importer && ./anki-python -m unittest test_export_anki)
 ```
 
 The browser suite uses a muted Chrome with intercepted HTTP and no external account. Pass a local pack directory to `node test/browser.mjs` for an offline restart and media check. `node test/check-import.mjs /path/to/pack` checks every question and answer and prints only aggregate counts.
+
+## Reviewing
+
+Select a deck to set how new cards mix with reviews or to unbury cards before rollover. Imported decks carry their own order, daily limits, learning steps and sibling rules. For imports made before order was recorded, a multi-deck collection starts with new cards after reviews in the mining deck and mixed elsewhere. Change this on the deck screen. The underlined counter identifies the current queue.
+
+Space or Enter reveals the answer, then selects Good. Once the answer is visible, 1 through 4 grade Again, Hard, Good or Easy. Use R or F5 to replay, minus to bury, @ to suspend and U or Cmd/Ctrl-Z to undo. Keyboard shortcuts respect focused controls. A less-than sign on a learning interval means the card can appear sooner when the queue runs out.
+
+Seiun uses FSRS-7. Intervals, learning delays and the order of individual cards tied on a due date can differ from Anki. Replay follows the imported audio order when using the original front. The simplified word front stays silent.
 
 ## How sync works
 

@@ -140,19 +140,59 @@ export function front(card,prefs){
 }
 export function cardView(api){
  const urls=new Set()
- let audio,generation=0,playback=0
+ let audio,generation=0,playback=0,tracks=[]
  function pause(){
     playback++
-    audio?.pause()
+    if(audio){audio.pause();audio.removeAttribute('src');audio=null}
     globalThis.speechSynthesis?.cancel()
  }
  function stop(){
     generation++
     pause()
-    if(audio){audio.removeAttribute('src');audio=null}
+    tracks=[]
     for(const url of urls)URL.revokeObjectURL(url)
     urls.clear()
  }
+ // Play the visible side in template order. Starting another request supersedes
+ // downloads and queued ended/error callbacks from the previous playback.
+ function play(items){
+    if(!items.length||document.hidden)return
+    pause()
+    const id=playback
+    let index=0
+    const current=()=>id===playback&&!document.hidden
+    async function next(){
+       if(!current()||index>=items.length)return
+       const track=items[index++]
+       let done=false
+       const finish=failed=>{
+          if(!current()||done)return
+          done=true
+          track.button.textContent=failed?'Retry':'▶'
+          queueMicrotask(next)
+       }
+       try{
+          if(track.reading){
+             const speech=new SpeechSynthesisUtterance(track.reading)
+             speech.lang=track.locale.replace('_','-')
+             speech.onend=()=>finish(false)
+             speech.onerror=()=>finish(true)
+             speechSynthesis.speak(speech)
+          }else{
+             const src=track.src||await track.load()
+             if(!current())return
+             if(!src)throw Error('Missing recording')
+             track.src=src
+             audio=new Audio(src)
+             audio.onended=()=>finish(false)
+             audio.onerror=()=>finish(true)
+             await audio.play()
+          }
+       }catch{finish(true)}
+    }
+    next()
+ }
+ const replay=()=>play(tracks)
  async function render(card,prefs,answer,target){
    stop()
    const gen=generation
@@ -161,11 +201,12 @@ export function cardView(api){
    target.classList.toggle('paper',!imported||imported.includes('front-vocab')||imported.includes('ig-prompt'))
    if(!answer){
      const prompt=front(card,prefs)
-     if(!prefs.original||!imported||prompt.classList.contains('recall')){target.append(prompt);return}
+     const plainRecall=prompt.classList.contains('recall')&&!/\[(sound|tts):|<audio\b/i.test(imported)
+     if(!prefs.original||!imported||plainRecall){target.append(prompt);return}
    }
    const body=el('article','answer card')
    body.lang='ja'
-   if(card.back){
+   if(!answer||card.back){
      body.append(clean(answer?card.back:card.front))
      if(answer)formatImportedAnswer(body)
      else if(body.querySelector('.ig-front-word'))body.querySelector('.def-header')?.remove()
@@ -178,6 +219,15 @@ export function cardView(api){
        block.append(cls==='example'?example(clean(text)):clean(text))
        body.append(block)
      }
+     // The senders may attach the frame, word and clip in different orders.
+     // Only resolve field tags that point to recordings attached to this card.
+     const controls=el('div','ig-audio')
+     for(const [label,tag] of [['Word',card.wordAudio],['Sentence',card.sentenceAudio]]){
+       if(!tag||body.textContent.includes(tag)||controls.textContent.includes(tag))continue
+       if(card.media?.some(m=>m.mime.startsWith('audio/')&&tag==='[sound:'+m.name+']'))
+          controls.append(el('span','',label+' '+tag))
+     }
+     if(controls.childElementCount)body.append(controls)
      for(const m of card.media||[]){
        if(m.mime.startsWith('image/')){
          if([...body.querySelectorAll('img')].some(img=>img.getAttribute('src')===m.name))continue
@@ -196,9 +246,6 @@ export function cardView(api){
      if(name)images.push([img,name])
      else img.remove()
    }
-   for(const item of body.querySelectorAll('audio,source')){
-      if(item.hasAttribute('src'))item.replaceWith('[sound:'+item.getAttribute('src')+']')
-   }
    const resolve=async name=>{
       const blob=await api.media(card,name)
       if(!active())return null
@@ -206,51 +253,44 @@ export function cardView(api){
       urls.add(link)
       return link
    }
-   const audioButtons=[]
-   const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
-   const textNodes=[]
-   while(walker.nextNode())textNodes.push(walker.currentNode)
-   for(const node of textNodes){
-     const text=node.nodeValue,parts=[]
-     let last=0
-     for(const match of text.matchAll(/\[(?:sound:([^\]]+)|tts:([a-zA-Z_-]+):([^\]]+))\]/gi)){
-       const [,file,locale,reading]=match
-       const button=el('button','sound','▶')
-       const number=audioButtons.length+1
-       button.setAttribute('aria-label',file?'Play recording '+number:'Speak reading')
-       let src
-       const play=async()=>{
-         if(!active()||document.hidden)return
-         pause()
-         const request=playback
-         if(reading){
-            const speech=new SpeechSynthesisUtterance(reading)
-            speech.lang=locale.replace('_','-')
-            speechSynthesis.speak(speech)
-         }else{
-           src=src||await resolve(file)
-           if(!active()||!src||request!==playback||document.hidden)return
-           audio=new Audio(src)
-           await audio.play()
-         }
-       }
-       button.onclick=()=>play().catch(()=>{button.textContent='Retry'})
-       parts.push(text.slice(last,match.index),button)
-       last=match.index+match[0].length
-       audioButtons.push({play,file})
+   const recordings=body=>{
+     const items=[]
+     for(const item of body.querySelectorAll('audio')){
+        const src=item.getAttribute('src')||item.querySelector('source[src]')?.getAttribute('src')
+        if(src)item.replaceWith('[sound:'+src+']')
      }
-     if(parts.length)node.replaceWith(...parts,text.slice(last))
+     const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
+     const textNodes=[]
+     while(walker.nextNode())textNodes.push(walker.currentNode)
+     for(const node of textNodes){
+       const text=node.nodeValue,parts=[]
+       let last=0
+       for(const match of text.matchAll(/\[(?:sound:([^\]]+)|tts:([a-zA-Z_-]+):([^\]]+))\]/gi)){
+         const [,file,locale,reading]=match
+         const button=el('button','sound','▶')
+         button.setAttribute('aria-label',file?'Play recording '+(items.length+1):'Speak reading')
+         const track={button,locale,reading,load:()=>resolve(file)}
+         items.push(track)
+         button.onclick=()=>{if(active())play([track])}
+         parts.push(text.slice(last,match.index),button)
+         last=match.index+match[0].length
+       }
+       if(parts.length)node.replaceWith(...parts,text.slice(last))
+     }
+     return items
    }
+   const side=recordings(body)
+   // Anki's replay command may include the question, but automatic answer
+   // playback only plays answer tags. A simplified prompt stays silent.
+   tracks=answer&&prefs.original&&imported&&!prefs.skipQuestionOnReplay
+     ?[...recordings(clean(imported)),...side]:side
    if(!answer&&!prefs.furigana)body.querySelectorAll('rt,rp,.ig-reading').forEach(n=>n.remove())
    target.append(body)
-   if(answer&&prefs.autoplay){
-      const first=audioButtons.find(a=>a.file)
-      if(first)first.play().catch(()=>{})
-   }
+   if(prefs.autoplay)play(side)
    await Promise.all(images.map(async([img,name])=>{
       try{const url=await resolve(name);if(url)img.src=url}
       catch{if(active())img.replaceWith(el('span','muted','Image unavailable offline'))}
    }))
  }
- return {render,stop,pause}
+ return {render,stop,pause,replay}
 }

@@ -133,9 +133,12 @@ export async function connect(transport=request){
  }
  async function record(e){
    const tx=db.transaction(['events','outbox'],'readwrite',{durability:'strict'})
-   await tx.objectStore('events').add(e,e.id)
-   await tx.objectStore('outbox').add(e,e.id)
-   await tx.done
+   // Unbury a deck in one durable transaction, using the existing per-card event format.
+   const writes=[tx.done]
+   for(const item of Array.isArray(e)?e:[e]){
+      writes.push(tx.objectStore('events').add(item,item.id),tx.objectStore('outbox').add(item,item.id))
+   }
+   await Promise.all(writes)
  }
  // Explicit sync and an automatic grade upload can overlap. Read the outbox
  // only after the prior delivery commits, so the same event is never sent twice.

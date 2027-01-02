@@ -92,6 +92,27 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(latest['media']['one.bin'], old['media']['one.bin'])
         self.assertEqual(len(latest['cards']), 2)
 
+    def test_extend_backfills_only_missing_queue_preferences_and_expires_day_limits(self):
+        self.source['decks'][0].update(newLimitToday=0, reviewLimitToday=10)
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        previous = self.server.snapshot()
+        self.add()
+        deck = self.source['decks'][0]
+        del deck['newLimitToday'], deck['reviewLimitToday']
+        deck['options'].update(newMix=2, learnAheadSecs=0)
+        out = self.root / 'next'
+        self.build(out, self.published)
+        publish(self.server, out, False, extend=True)
+        latest = self.server.snapshot()
+        self.assertEqual(latest['decks'][0]['options'],
+                         dict(previous['decks'][0]['options'], newMix=2, learnAheadSecs=0))
+        edited = copy.deepcopy(latest)
+        edited['decks'][0]['options']['newMix'] = 1
+        edited['cards'].append(dict(edited['cards'][0], id='3'))
+        with self.assertRaises(ValueError):
+            check_additions(latest, edited)
+
     def test_rebuild_baseline_after_cleaning_private_files(self):
         from book_sync import restore_baseline
         self.build(self.published)

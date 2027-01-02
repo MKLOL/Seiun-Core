@@ -1,10 +1,12 @@
 import {connect,request} from './store.js'
-import {reconstruct,queue,nextReview,event,undoable} from './engine.js'
+import {day,reconstruct,queue,nextReview,event,undoable} from './engine.js'
 import {el,cardView} from './cards.js'
 const $=id=>document.getElementById(id)
 const main=$('main'),bar=$('buttons'),notice=$('notice'),sync=$('sync')
 let api,view,session,model,deckId,showing,flipped=false,locked=false,browsing=false,mode='home',syncing,dirty=false
-let revision=0,saving,undoId,query='',fontLoaded=false
+let revision=0,saving,query='',fontLoaded=false
+const undoStack=[]
+const canUndo=()=>undoable(model,undoStack.at(-1))
 let mediaStatus='',refreshBrowse
 function mediaMessage(message){
  mediaStatus=message
@@ -36,22 +38,30 @@ function screen(name,title,previous){
  back.onclick=previous||null
  $('decks').hidden=!!previous
  $('settings').hidden=name==='settings'
- $('undo').hidden=!undoId||name==='settings'
+ $('undo').hidden=!canUndo()||name==='settings'
  view?.stop()
 }
 function update(data){
  session=data
  model=reconstruct(data.doc,data.notes,data.events)
- if(!undoable(model,undoId)){undoId=null;$('undo').hidden=true}
+ while(undoStack.length&&!canUndo())undoStack.pop()
+ $('undo').hidden=!canUndo()||mode==='settings'
  if(!fontLoaded&&data.doc.media['_NotoSerifJP.otf']){
     fontLoaded=true
     api.media({},'_NotoSerifJP.otf').then(b=>b.arrayBuffer())
       .then(buffer=>new FontFace('Deck Mincho',buffer).load()).then(f=>document.fonts.add(f)).catch(()=>{fontLoaded=false})
  }
 }
-const counts=q=>{
+const counts=(q,card)=>{
  const box=el('div','counts')
- for(const [name,val] of [['new',q.fresh],['learning',q.learning],['review',q.review]])box.append(el('span',val?name:'zero',String(val)))
+ for(const [name,val] of [['new',q.fresh],['learning',q.learning],['review',q.review]]){
+    const value=el('span',val?name:'zero',String(val))
+    if(card&&name===(card.state===0?'new':card.state===2?'review':'learning')){
+       value.setAttribute('aria-current','true')
+       value.setAttribute('aria-label',name+' cards remaining, '+val)
+    }
+    box.append(value)
+ }
  return box
 }
 const cardCount=n=>n.toLocaleString()+(n===1?' card':' cards')
@@ -69,11 +79,13 @@ function home(){
  let due=0
  for(const deck of model.decks){
     const q=queue(model,deck)
+    // Anki hides its unused built-in Default deck once another deck exists.
+    if(deck.id==='1'&&!q.all.length&&model.decks.length>1&&!model.decks.some(d=>d.parentId===deck.id))continue
     const row=button('',()=>overview(deck.id),'row deck')
     const name=el('div','deckname',deck.name)
     name.append(el('small','',cardCount(q.all.length)))
     row.append(name,counts(q))
-    due+=q.fresh+q.review+q.learning
+    if(!deck.parentId)due+=q.fresh+q.review+q.learning
     table.append(row)
  }
  main.append(table)
@@ -98,6 +110,26 @@ function overview(id,start=false){
     block.append(row)
  }
  block.append(el('p','muted','FSRS-7 · '+Math.round(100*(d.options.retention??.9))+'% desired retention'))
+ const order=el('label','line','New cards')
+ const select=el('select')
+ for(const label of ['Mix with reviews','After reviews','Before reviews'])select.add(new Option(label))
+ select.selectedIndex=d.options.newMix??0
+ select.onchange=async()=>{
+    select.disabled=true
+    const newMix=select.selectedIndex
+    if(!await save(event('settings',{changes:{deckId:id,newMix}})))select.selectedIndex=d.options.newMix??0
+    select.disabled=false
+    if(mode==='overview'&&deckId===id)overview(id)
+ }
+ order.append(select)
+ block.append(order)
+ if(q.buried){
+    block.append(button('Unbury ('+q.buried+')',async()=>{
+       const at=Date.now()
+       const hidden=q.all.filter(c=>!c.suspended&&c.buriedUntil>=day(at,d.options.rollover))
+       if(hidden.length&&await save(hidden.map(c=>event('bury',{card:c.id,value:false},at)))&&mode==='overview'&&deckId===id)overview(id)
+    },'text'))
+ }
  if(!q.next.length){
     block.append(el('h3','','Caught up for now'))
     if(q.later[0])block.append(el('p','muted','Next learning card at '+new Date(q.later[0].due).toLocaleString()))
@@ -112,12 +144,13 @@ function study(c,answer=false,inspect=false){
  screen('review',d.name,inspect?browse:()=>overview(deckId))
  if(!inspect){
    const top=el('div','review-top')
-   top.append(counts(queue(model,d)),button('Bury',()=>change('bury'),'text'),button('Suspend',()=>change('suspend',{value:true}),'text'))
+   const selected=model.decks.find(deck=>deck.id===deckId)??d
+   top.append(counts(queue(model,selected),c),button('Bury',()=>change('bury'),'text'),button('Suspend',()=>change('suspend',{value:true}),'text'))
    main.append(top)
  }
  const frame=el('section',answer?'side':'side question')
  main.append(frame)
- const prefs={...model.prefs,autoplay:!inspect&&model.prefs.autoplay&&d.autoplay!==false}
+ const prefs={...model.prefs,skipQuestionOnReplay:d.options.skipQuestionOnReplay,autoplay:!inspect&&model.prefs.autoplay&&d.autoplay!==false}
  view.render(c,prefs,answer,frame).catch(()=>announce('The card could not load. Return to Decks and sync again.'))
  if(inspect){
    bar.append(button(c.suspended?'Unsuspend':'Suspend',()=>change('suspend',{value:!c.suspended}),'secondary'),button('Back to browse',browse,'primary'))
@@ -129,7 +162,9 @@ function study(c,answer=false,inspect=false){
      bar.append(b)
    })
  }else{
-   frame.onclick=()=>{if(!window.getSelection()?.toString())study(c,true)}
+   frame.onclick=e=>{
+     if(!e.target.closest('button,a,summary,input,textarea,select,[contenteditable]')&&!window.getSelection()?.toString())study(c,true)
+   }
    bar.append(button('Show answer',()=>study(c,true),'primary'))
  }
 }
@@ -140,9 +175,12 @@ async function save(e){
    saving=api.record(e)
    await saving
    revision++
-   if(e.type==='undo'||model.expired())update(await api.snapshot())
+   if(e.type==='undo'||Array.isArray(e)||model.expired())update(await api.snapshot())
    else model.apply(e)
-   undoId=e.type==='settings'?undoId:e.type==='undo'?null:e.id
+   if(e.type&&e.type!=='undo'&&e.type!=='settings'){
+      undoStack.push(e.id)
+      if(undoStack.length>100)undoStack.shift()
+   }
    announce('Saved on this device · Syncing…')
    push()
    return true
@@ -173,16 +211,17 @@ async function rate(index){
 async function change(type,data={}){
  const card=showing
  if(!card)return
- if(await save(event(type,{card:card.id,...data})))browsing?browse():overview(deckId,true)
+ if(await save(event(type,{card:card.id,...data}))&&showing===card)browsing?browse():overview(deckId,true)
 }
 async function undo(){
- const last=undoable(model,undoId)
+ const last=canUndo()
  if(!last)return
  if(await save(event('undo',{target:last.id}))){
     const c=model.cards.get(last.card)
-    if(mode==='review'&&!browsing){
-       deckId=c.deckId
-       if(model.accepted.some(e=>e.id===last.id))overview(deckId)
+    const d=model.decks.find(d=>d.id===c?.deckId)
+    // Undo the last card of a session directly from the completion screen.
+    if((mode==='review'||mode==='overview')&&!browsing&&d&&d.ancestorIds.includes(deckId)){
+       if(model.accepted.some(e=>e.id===last.id)||c.suspended||c.buriedUntil>=day(Date.now(),d.options.rollover))overview(deckId)
        else study(c)
     }else refreshScreen()
  }
@@ -198,7 +237,8 @@ function browse(){
  const draw=(limit=75)=>{
    query=search.value
    const q=query.toLowerCase().trim()
-   const matches=[...model.cards.values()].filter(c=>(!deckId||c.deckId===deckId)&&(!q||[c.word,c.reading,c.meaning,c.sentence,c.source].some(s=>s?.toLowerCase().includes(q))))
+   const permitted=new Set(model.decks.filter(d=>!deckId||d.id===deckId||d.ancestorIds?.includes(deckId)).map(d=>d.id))
+   const matches=[...model.cards.values()].filter(c=>permitted.has(c.deckId)&&(!q||[c.word,c.reading,c.meaning,c.sentence,c.source].some(s=>s?.toLowerCase().includes(q))))
    results.replaceChildren(el('p','muted',matches.length.toLocaleString()+(matches.length===1?' match':' matches')))
    let offset=0
    function page(count=75){
@@ -229,7 +269,7 @@ function settings(){
  screen('settings','Study settings',home)
  const section=el('section','panel')
  section.append(el('h2','','Card front'))
- for(const [k,title] of [['furigana','Show furigana'],['example','Show example sentence'],['original','Use original imported front'],['autoplay','Play recording on answer']]){
+ for(const [k,title] of [['furigana','Show furigana'],['example','Show example sentence'],['original','Use original imported front'],['autoplay','Play audio automatically']]){
    const row=el('label','line')
    const input=el('input')
    input.type='checkbox';input.dataset.preference=k;input.checked=model.prefs[k]
@@ -269,7 +309,7 @@ function settings(){
 }
 function refreshScreen(){
  if(mode==='home'||mode==='loading')home()
- else if(mode==='overview')overview(deckId)
+ else if(mode==='overview'&&document.activeElement?.tagName!=='SELECT')overview(deckId)
  else if(mode==='browse')refreshBrowse()
  else if(mode==='settings'){
     for(const input of main.querySelectorAll('[data-preference]')){
@@ -309,7 +349,7 @@ async function refresh(){
            const current=revision,local=await api.snapshot()
            if(!locked&&current===revision)update(local)
         }
-        if(!locked&&(mode==='home'||mode==='overview'))refreshScreen()
+        if(!locked&&(mode==='home'||mode==='overview')&&document.activeElement?.tagName!=='SELECT')refreshScreen()
       }
       let version=revision,data=await api.sync()
       // A local grade may have committed after sync read its snapshot.
@@ -366,13 +406,33 @@ $('undo').onclick=undo
 $('settings').onclick=()=>{if(model)settings()}
 sync.onclick=refresh
 document.addEventListener('keydown',e=>{
- if(e.repeat||e.defaultPrevented||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey||
-    $('reportMenu')?.open||mode!=='review'||browsing||locked)return
- if(e.target.closest('button,summary,a,input,textarea,select,[contenteditable]'))return
- if([' ','Enter','1','2','3','4'].includes(e.key)){
-   e.preventDefault()
-   if(!flipped)study(showing,true)
-   else rate(Number(e.key)>0?Number(e.key)-1:2)
+ if(e.repeat||e.defaultPrevented||e.isComposing||e.altKey||$('reportMenu')?.open||locked||
+    e.target.closest('input,textarea,select,[contenteditable]'))return
+ const key=e.key
+ if(e.ctrlKey||e.metaKey){
+    if(key==='z'&&!e.shiftKey&&canUndo()&&mode!=='settings'){e.preventDefault();undo()}
+    return
+ }
+ if(e.shiftKey&&key!=='@')return
+ if(key==='u'&&canUndo()&&mode!=='settings'){e.preventDefault();undo();return}
+ if(mode!=='review'||browsing)return
+ if(key===' '||key==='Enter'){
+    if(e.target.closest('button,summary,a'))return
+    e.preventDefault()
+    if(flipped)rate(2)
+    else study(showing,true)
+ }else if(['1','2','3','4'].includes(key)){
+    e.preventDefault()
+    if(flipped)rate(Number(key)-1)
+ }else if(key==='r'||key==='F5'){
+    e.preventDefault()
+    view.replay()
+ }else if(key==='-'){
+    e.preventDefault()
+    change('bury')
+ }else if(key==='@'){
+    e.preventDefault()
+    change('suspend',{value:true})
  }
 })
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();else view?.pause()})

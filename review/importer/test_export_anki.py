@@ -56,6 +56,47 @@ class ImportTests(unittest.TestCase):
             finally:
                 col.close()
 
+    def test_native_queue_settings_and_expiring_overrides(self):
+        with tempfile.TemporaryDirectory() as parent:
+            lang.set_lang("en_US")
+            path = Path(parent) / "synthetic.anki2"
+            col = Collection(str(path))
+            try:
+                prefs = col.get_preferences()
+                prefs.scheduling.learn_ahead_secs = 0
+                col.set_preferences(prefs)
+                col.set_config("newCardsIgnoreReviewLimit", True)
+                config = col.decks.get_config(1)
+                config.update(newMix=2, interdayLearningMix=1, newPerDayMinimum=2,
+                              reviewOrder=4, newSortOrder=1, newGatherPriority=3, replayq=False)
+                col.decks.update_config(config)
+                today = col.sched.today
+                deck = col.decks.get(1)
+                deck.update(newLimit=7, reviewLimit=25,
+                            newLimitToday=dict(limit=0, today=today),
+                            reviewLimitToday=dict(limit=3, today=today))
+                col.decks.update(deck)
+                def exported(name):
+                    copy = Path(parent) / name
+                    snapshot(path, copy)
+                    with closing(private_db(copy)) as db:
+                        return render(db, col, Media(set()))["decks"][0]
+                current = exported("current.anki2")
+                expected = dict(newMix=2, interdayLearningMix=1, newPerDayMinimum=2, learnAheadSecs=0,
+                                reviewOrder=4, newSortOrder=1, newGatherPriority=3, newLimit=7,
+                                reviewLimit=25, newCardsIgnoreReviewLimit=True, skipQuestionOnReplay=True)
+                self.assertEqual({k: current["options"][k] for k in expected}, expected)
+                self.assertEqual(current["newLimitToday"], 0)
+                self.assertEqual(current["reviewLimitToday"], 3)
+                deck.update(newLimitToday=None, reviewLimitToday=dict(limit=3, today=today+1))
+                col.decks.update(deck)
+                no_override = exported("no_override.anki2")
+                self.assertNotIn("newLimitToday", no_override)
+                self.assertNotIn("reviewLimitToday", no_override)
+                self.assertEqual(no_override["options"], current["options"])
+            finally:
+                col.close()
+
     def test_native_audio_and_tts(self):
         m = Media({"test.mp3"})
         out = SimpleNamespace(question_av_tags=[SoundOrVideoTag("test.mp3")],

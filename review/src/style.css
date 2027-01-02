@@ -44,3 +44,7 @@
 /* Multiple on/kun readings on an isolated kanji must wrap above the character. */
 .word .readings{display:inline-flex;max-width:100%;flex-direction:column-reverse;align-items:center}
 .word .readings rt{display:block;font-size:clamp(18px,3.5vw,28px);max-width:100%;line-height:1.45;white-space:normal;overflow-wrap:anywhere}
+
+.review-top [aria-current]{text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:2px}
+.overview select{font:inherit;font-size:.91rem;max-width:65%;min-height:44px;padding:6px;border-radius:8px;background:var(--panel);color:var(--ink);border:1px solid var(--line)}
+.overview button.text{margin-top:4px;padding-inline:0}

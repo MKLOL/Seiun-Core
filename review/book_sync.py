@@ -90,6 +90,13 @@ def load_snapshot(manifest,read):
     if len(doc['cards'])!=header['cards'] or len(doc['media'])!=header['media']:raise ValueError('Invalid snapshot')
     return doc
 
+# Older imports did not record these queue/display options. Accept them once,
+# while keeping every previously published deck setting (including weights) pinned.
+ADDITIVE_OPTIONS = {
+    'newMix', 'interdayLearningMix', 'newCardsIgnoreReviewLimit', 'newPerDayMinimum',
+    'learnAheadSecs', 'reviewOrder', 'newSortOrder', 'newGatherPriority', 'skipQuestionOnReplay',
+}
+
 def check_additions(previous,latest):
     from datetime import date
     decks={d['id']:d for d in latest['decks']}
@@ -98,10 +105,13 @@ def check_additions(previous,latest):
     for old in previous['decks']:
         current=decks.get(old['id'])
         if current is None:raise ValueError('Deck removed')
-        expected=old
+        additions={k:v for k,v in current['options'].items() if k in ADDITIVE_OPTIONS and k not in old['options']}
+        expected={**old,'options':{**old['options'],**additions}}
         if date.fromisoformat(current['studyDay'])>date.fromisoformat(old['studyDay']):
-            # Anki's daily counters roll over even when no cards have been touched.
-            expected={**old,'studyDay':current['studyDay'],'newToday':0,'reviewToday':0}
+            # Counters and temporary overrides expire even if no cards have been touched.
+            expected.update(studyDay=current['studyDay'],newToday=0,reviewToday=0)
+            expected.pop('newLimitToday',None)
+            expected.pop('reviewLimitToday',None)
         if current!=expected:
             raise ValueError('Deck settings or counts changed. Repack with the original --baseline.')
     index={c['id']:c for c in latest['cards']}

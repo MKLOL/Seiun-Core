@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
-import {migrate, preview, studyDayStart} from '../src/schedule.js'
+import {migrate, preview, studyDayStart,intervalLabel} from '../src/schedule.js'
 
 const DAY = 86_400_000, MINUTE = 60_000
 const now = new Date(2027, 0, 1, 12).getTime()
@@ -25,7 +25,7 @@ test('mixed learning, lapse, relearning and fractional-day answers match fsrs-rs
   const card = migrate(reviewed, history)
   checkMemory(card.memory, [5.048548, 8.831879, 56.729557])
   const buttons = preview(card, t + 4.75*DAY, {retention: 0.92, fuzz: false})
-  assert.deepEqual(buttons.map(b => b.label), ['10m','1d','2d','3d'])
+  assert.deepEqual(buttons.map(b => b.label), ['<10m','1d','2d','3d'])
   checkMemory(buttons[0].card.memory, [1.5477849, 9.640709, 0.6704468])
   checkMemory(buttons[1].card.memory, [7.7319913, 9.218806, 102.706505])
   checkMemory(buttons[2].card.memory, [9.242739, 8.74586, 131.34323])
@@ -34,18 +34,18 @@ test('mixed learning, lapse, relearning and fractional-day answers match fsrs-rs
 
 test('new steps, failed step, progression and one-step Hard', () => {
   const choices = preview(fresh, now)
-  assert.deepEqual(choices.slice(0,3).map(b => b.label), ['1m','5.5m','10m'])
+  assert.deepEqual(choices.slice(0,3).map(b => b.label), ['<1m','<6m','<10m'])
   assert.deepEqual(choices.map(b => b.card.state), [1,1,1,2])
   assert.equal(choices[1].card.due, now + 330_000)
   const firstGood = choices[2].card
   const second = preview(firstGood, firstGood.due)
   assert.deepEqual(second.map(b => b.card.state), [1,1,2,2])
   assert.equal(second[0].card.step, 0)
-  assert.equal(second[1].label, '10m')
+  assert.equal(second[1].label, '<10m')
   assert.equal(second[2].card.reps, 2)
   assert.equal(second[2].card.id, fresh.id)
-  assert.equal(preview(fresh, now, {learningSteps:[0.5]})[1].label, '45s')
-  assert.deepEqual(preview(fresh, now, {learningSteps:[2,5,12]}).slice(0,3).map(b => b.label), ['2m','3.5m','5m'])
+  assert.equal(preview(fresh, now, {learningSteps:[0.5]})[1].label, '<45s')
+  assert.deepEqual(preview(fresh, now, {learningSteps:[2,5,12]}).slice(0,3).map(b => b.label), ['<2m','<4m','<5m'])
 })
 
 test('a review lapse counts once even after repeated failures in relearning', () => {
@@ -57,7 +57,7 @@ test('a review lapse counts once even after repeated failures in relearning', ()
   const next = preview(lapse, lapse.due)
   assert.deepEqual(next.map(b => b.card.lapses), [3,3,3,3])
   assert.deepEqual(next.map(b => b.card.state), [3,3,2,2])
-  assert.equal(next[1].label, '15m')
+  assert.equal(next[1].label, '<15m')
 })
 
 test('migrating preserves due, repetitions, queue, deck options and the source record', () => {
@@ -132,4 +132,14 @@ test('missing review date uses the original interval, never the Unix epoch',()=>
    assert.equal(c.lastReview,valid.lastReview)
    assert.deepEqual(preview(c,now),preview(valid,now))
  }
+})
+
+test('Anki answer labels round display only and respect learn ahead',()=>{
+ assert.deepEqual([330,1200,5300,30*86400,31*86400,45*86400,366*86400].map(s=>intervalLabel(s)),
+   ['<6m','20m','1.5h','30d','1mo','1.5mo','1y'])
+ const hard=preview(fresh,now,{learnAheadSecs:0})[1]
+ assert.equal(hard.label,'6m')
+ assert.equal(hard.card.due,now+330000)
+ assert.equal(hard.card.interday,false)
+ assert.equal(preview(fresh,new Date(2027,0,1,3,59).getTime())[2].card.interday,true)
 })

@@ -72,6 +72,11 @@ if(path){
  await page.locator('.word').waitFor()
  assert.equal(await page.locator('rt').innerText(),'ちか')
  assert.equal(await page.locator('.example').count(),0)
+ for(const key of ['1','2','3','4'])await page.keyboard.press(key)
+ assert.equal(await page.locator('.question').count(),1)
+ assert.equal(await page.locator('.grade').count(),0)
+ assert.equal(await page.locator('.new[aria-current=true]').innerText(),'1')
+ assert.ok(await page.locator('.new[aria-current=true]').evaluate(e=>getComputedStyle(e).textDecorationLine.includes('underline')))
  await tap('Settings')
  await page.getByText('Show furigana').click()
  await page.waitForTimeout(120)
@@ -96,7 +101,7 @@ if(path){
  assert.equal(rates.length,1)
  assert.equal(rates[0].time,gradedAfter)
  await tap('Undo')
- await tap('Study now')
+ await page.locator('.question').waitFor()
  online=false
  await page.keyboard.press('Space')
  await page.keyboard.press('4')
@@ -203,6 +208,58 @@ if(path){
     assert.deepEqual(await page.evaluate(()=>window.reports.at(-1)),{open:false,buttons:4})
     assert.equal(await page.locator('.answer rt').innerText(),'ちか')
  }
+ // Use a second, offline-capable account and a fixed midday clock so interval
+ // labels never depend on when the test crosses the study day boundary.
+ const practice={...doc,decks:[{id:'1',name:'Default',options:{}},{...doc.decks[0],id:'2'}],
+    cards:['月','火','水'].map((word,i)=>({id:String(i+10),deckId:'2',word,state:0,due:0,position:i}))}
+ const data=gzipSync(JSON.stringify(practice))
+ files.set('data/'+hash(data),data)
+ files.set('manifest',Buffer.from(JSON.stringify({root:[hash(data)],cards:3,v:1,fsrs:7,media:0})))
+ const studyPage=await browser.newPage({viewport:{width:320,height:540}})
+ studyPage.on('pageerror',e=>errors.push(e.name))
+ studyPage.setDefaultTimeout(5000)
+ await studyPage.route('**/*',async route=>route.request().url()==='https://study.local/'
+    ?route.fulfill({contentType:'text/html',body:read('dist/study.html')}):route.abort())
+ await studyPage.addInitScript(fixture=>{
+   let time=new Date(2027,0,1,12).valueOf()
+   Date.now=()=>++time
+   window.SeiunCards={postMessage(text){
+      const {op,id,key}=JSON.parse(text)
+      const result=op==='identity'?'shortcuts':op==='get'?fixture[key.slice(9)]??null:op==='list'?[]:true
+      window.SeiunCards.onmessage({data:JSON.stringify({id,result})})
+   }}
+ },Object.fromEntries([...files].filter(([k])=>k==='manifest'||k.startsWith('data/')).map(([k,b])=>[k,b.toString('base64')])))
+ await studyPage.goto('https://study.local/')
+ const press=key=>studyPage.keyboard.press(key)
+ const word=async text=>studyPage.getByText(text,{exact:true}).waitFor()
+ const deck=studyPage.locator('.deck')
+ await deck.click()
+ const order=studyPage.getByRole('combobox',{name:'New cards'})
+ await order.selectOption({index:2})
+ await studyPage.waitForFunction(()=>!document.querySelector('select').disabled)
+ assert.equal(await studyPage.evaluate(()=>document.querySelector('.overview').scrollWidth<=document.querySelector('.overview').clientWidth),true)
+ await studyPage.getByText('Study now',{exact:true}).click()
+ await word('月')
+ await press('Space')
+ await studyPage.locator('.grade').first().waitFor()
+ assert.deepEqual((await studyPage.locator('.grade small').allTextContents()).slice(0,3),['<1m','<6m','<10m'])
+ await press('4');await word('火')
+ await press('-');await word('水')
+ await press('@');await word('Caught up for now')
+ await press('u');await word('水')
+ await press('Control+z');await word('火')
+ await press('Meta+z');await word('月')
+ await press('-');await word('火')
+ await press('-');await word('水')
+ await studyPage.getByRole('button',{name:'Back',exact:true}).click()
+ await studyPage.getByText('Unbury (2)',{exact:true}).click()
+ await studyPage.waitForFunction(()=>document.querySelector('.overview .new')?.textContent==='3')
+ await studyPage.reload()
+ await deck.click()
+ assert.equal(await order.evaluate(s=>s.selectedIndex),2)
+ assert.equal(await studyPage.locator('.overview .new').innerText(),'3')
+ await studyPage.close()
+ console.log('Shortcut, interval, multi-level undo, deck order and bulk unbury checks passed.')
  console.log('Android reports preserve the answer and dismiss the menu before capture.')
  console.log('Browser passed. Ruby, toggles, grades, Undo, keyboard, persistence, injection protection.')
 }

@@ -195,30 +195,35 @@ def history(rows):
     return result
 
 
-def deck_record(row, configs, today, study_date, rollover):
+def deck_record(row, configs, today, study_date, rollover, learn_ahead_secs, ignore_review_limit):
     deck = Deck.KindContainer.FromString(row["kind"])
     if not deck.HasField("normal"):
         raise ValueError("Filtered decks must be returned before import")
     normal = deck.normal
     common = Deck.Common.FromString(row["common"])
     config = configs[normal.config_id]
-    def limit(name, default):
-        override = getattr(normal, name + "_today")
-        if normal.HasField(name + "_today") and override.today == today:
-            return override.limit
-        return getattr(normal, name) if normal.HasField(name) else default
+    # Today-only overrides expire at rollover. Zero is a real limit.
+    overrides = {}
+    for key, field in (("newLimitToday", "new_limit_today"), ("reviewLimitToday", "review_limit_today")):
+        if normal.HasField(field) and getattr(normal, field).today == today:
+            overrides[key] = getattr(normal, field).limit
     options = dict(retention=round(normal.desired_retention or config.desired_retention or 0.9, 6),
                    learningSteps=list(config.learn_steps), relearningSteps=list(config.relearn_steps),
                    maxInterval=config.maximum_review_interval or 36500, rollover=rollover,
-                   newLimit=limit("new_limit", config.new_per_day),
-                   reviewLimit=limit("review_limit", config.reviews_per_day),
+                   newLimit=normal.new_limit if normal.HasField("new_limit") else config.new_per_day,
+                   reviewLimit=normal.review_limit if normal.HasField("review_limit") else config.reviews_per_day,
+                   newMix=config.new_mix, interdayLearningMix=config.interday_learning_mix,
+                   newCardsIgnoreReviewLimit=ignore_review_limit, newPerDayMinimum=config.new_per_day_minimum,
+                   learnAheadSecs=learn_ahead_secs, reviewOrder=config.review_order,
+                   newSortOrder=config.new_card_sort_order, newGatherPriority=config.new_card_gather_priority,
+                   skipQuestionOnReplay=config.skip_question_when_replaying_answer,
                    leechThreshold=config.leech_threshold, suspendLeeches=config.leech_action == 0,
                    buryNew=config.bury_new,
                    buryReviews=config.bury_reviews, buryLearning=config.bury_interday_learning)
     return dict(id=str(row["id"]), name=row["name"].replace("\x1f", "::"), options=options,
                 autoplay=not config.disable_autoplay, studyDay=study_date.isoformat(),
                 newToday=common.new_studied if common.last_day_studied == today else 0,
-                reviewToday=common.review_studied if common.last_day_studied == today else 0)
+                reviewToday=common.review_studied if common.last_day_studied == today else 0, **overrides)
 
 
 def timing(row, options, today, study_date):
@@ -248,7 +253,9 @@ def render(db, collection, media):
     rollover = collection.get_config("rollover", 4)
     study_date = datetime.fromtimestamp(collection.sched.day_cutoff).date() - timedelta(days=1)
     configs = {r["id"]: DeckConfig.Config.FromString(r["config"]) for r in db.execute("select * from deck_config")}
-    decks = {str(r["id"]): deck_record(r, configs, today, study_date, rollover)
+    learn_ahead_secs = collection.get_preferences().scheduling.learn_ahead_secs
+    ignore_review_limit = collection.get_config("newCardsIgnoreReviewLimit", False)
+    decks = {str(r["id"]): deck_record(r, configs, today, study_date, rollover, learn_ahead_secs, ignore_review_limit)
              for r in db.execute("select * from decks order by id")}
     events = history(db.execute("select cid,id,ease,type,factor,ivl from revlog where cid in (select id from cards) order by id"))
     cards = []
