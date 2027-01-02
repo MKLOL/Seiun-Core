@@ -304,7 +304,32 @@ fn bucket_hours(row: &Row, reset: i32, legacy_zone: &str) -> Vec<(NaiveDateTime,
         return Vec::new();
     };
     let legacy = Zone::parse(legacy_zone).unwrap_or(Zone::Named(New_York));
-    row_hours(row, date, reset.clamp(0, 23) as u32, legacy)
+    bounded_hours(row, date, reset.clamp(0, 23) as u32, legacy).0
+}
+
+// The row total is authoritative for both the hourly chart and daily statistics.
+// Time without a recorded hour belongs to the row's date, never a made-up hour.
+fn bounded_hours(
+    row: &Row,
+    date: NaiveDate,
+    reset: u32,
+    legacy: Zone,
+) -> (Vec<(NaiveDateTime, f64)>, f64) {
+    if !row.seconds.is_finite() || row.seconds <= 0.0 {
+        return (Vec::new(), 0.0);
+    }
+    let mut hours = row_hours(row, date, reset, legacy);
+    let known = hours
+        .iter()
+        .map(|&(_, seconds)| seconds)
+        .fold(0.0, add_seconds);
+    if known > row.seconds {
+        let scale = row.seconds / known;
+        for (_, seconds) in &mut hours {
+            *seconds *= scale;
+        }
+    }
+    (hours, (row.seconds - known).max(0.0))
 }
 
 fn row_hours(row: &Row, date: NaiveDate, reset: u32, legacy: Zone) -> Vec<(NaiveDateTime, f64)> {
@@ -385,23 +410,10 @@ fn project(input: Projection) -> BTreeMap<NaiveDate, ReadingDay> {
         let Some(date) = date_key(&row.date) else {
             continue;
         };
-        if !row.seconds.is_finite() || row.seconds <= 0.0 {
-            continue;
-        }
-        let hours = row_hours(row, date, reset, legacy);
-        let known = hours
-            .iter()
-            .map(|&(_, seconds)| seconds)
-            .fold(0.0, add_seconds);
-        let scale = if known > row.seconds {
-            row.seconds / known
-        } else {
-            1.0
-        };
-        let unknown = (row.seconds - known * scale).max(0.0);
+        let (hours, unknown) = bounded_hours(row, date, reset, legacy);
         for (day, seconds) in hours
             .into_iter()
-            .map(|(hour, seconds)| (reading_day(hour, reset), seconds * scale))
+            .map(|(hour, seconds)| (reading_day(hour, reset), seconds))
             .chain([(date, unknown)])
         {
             if seconds <= 0.0 {
@@ -636,6 +648,46 @@ mod tests {
         assert_eq!(days["2026-11-08"]["characters"], 11);
         assert_eq!(days["2026-11-09"]["characters"], 2);
         assert_eq!(days.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hourly_details_and_days_share_the_same_row_total_across_reset() {
+        for (total, before, after, unknown) in [
+            (60.0, 20.0, 40.0, 0.0),
+            (90.0, 30.0, 60.0, 0.0),
+            (110.0, 30.0, 60.0, 20.0),
+            (0.0, 0.0, 0.0, 0.0),
+            (-1.0, 0.0, 0.0, 0.0),
+        ] {
+            let record = row(
+                "device",
+                "2026-11-09",
+                total,
+                None,
+                json!({"2026-11-09T02:00": 30, "2026-11-09T03:00": 60}),
+            );
+            let hours = handle(
+                "streak.hours",
+                json!({"row": record, "reset": 3, "legacyZone": "America/New_York"}),
+            )
+            .unwrap();
+            let days = projection(&[record], json!([]));
+            if total <= 0.0 {
+                assert_eq!(hours, json!([]));
+                assert_eq!(days, json!({}));
+                continue;
+            }
+            assert_eq!(
+                hours,
+                json!([
+                    ["2026-11-09T02:00:00", before],
+                    ["2026-11-09T03:00:00", after]
+                ])
+            );
+            assert_eq!(days["2026-11-08"]["seconds"], before);
+            assert_eq!(days["2026-11-09"]["seconds"], after + unknown);
+            assert_eq!(before + after + unknown, total);
+        }
     }
 
     #[test]
