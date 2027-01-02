@@ -104,6 +104,7 @@ internal const val STUDY_SOUND_BYTES = 640 * 1024
 internal const val STUDY_NOTE_BYTES = 2 * 1024 * 1024
 
 internal class DuplicateStudyWord : Exception()
+internal class RejectedStudyWrite(cause: HttpSyncException) : Exception(cause)
 
 private suspend fun verifyStudyWrite(
     client: HttpSyncKvTransport, key: String, body: ByteArray, receipt: HttpSyncKvWriteResponse,
@@ -122,6 +123,9 @@ private suspend fun createOrConfirm(
     val receipt = try {
         client.putIfUnchanged(key, "application/json", body, expectedEtag = null)
     } catch (error: HttpSyncException) {
+        // Only the write itself can reject this card. A failed read, even
+        // while confirming a conflict or receipt, leaves delivery uncertain.
+        if (error.httpCode in setOf(400, 413, 422)) throw RejectedStudyWrite(error)
         if (error.httpCode != 409 && error.httpCode != 412) throw error
         val existing = client.getBounded(key, readLimit) ?: throw error
         return existing.body.contentEquals(body)
@@ -179,6 +183,7 @@ internal class BookSyncMining {
         require(note.id == studyNoteId(note.word) && note.v == 1)
         // Always re-read the account preference for a save. The popup cache is advisory.
         val allowed = readPermission(client)
+        fun duplicateId() = CoreStudyNote.hash(UUID.randomUUID().toString().toByteArray())
         val destination = note.destination ?: run {
             val exists = note.id in imported(client) ||
                 client.getBounded(NOTE_PREFIX + note.id, CoreStudyNote.MAX) != null
@@ -186,31 +191,28 @@ internal class BookSyncMining {
                 remember(client, note.id)
                 throw DuplicateStudyWord()
             }
-            if (exists) CoreStudyNote.hash(UUID.randomUUID().toString().toByteArray()) else note.id
+            if (exists) duplicateId() else note.id
         }
-        require(noteKey.matches(NOTE_PREFIX + destination))
-        val body = Json.encodeToString(note.copy(id = destination)).toByteArray()
-        require(body.size <= STUDY_NOTE_BYTES)
-        val key = NOTE_PREFIX + destination
-        // Guard old servers too. Never reroll a random destination after an uncertain upload.
-        if (destination != note.id || note.destination != null) {
-            val prior = client.getBounded(key, CoreStudyNote.MAX)
-            if (prior != null) {
-                if (prior.body.contentEquals(body)) {
-                    remember(client, note.id)
-                    return@withLock
-                }
+        suspend fun confirm(id: String): Boolean {
+            val key = NOTE_PREFIX + id
+            require(noteKey.matches(key))
+            val body = Json.encodeToString(note.copy(id = id)).toByteArray()
+            require(body.size <= STUDY_NOTE_BYTES)
+            // A lost acknowledgement is accepted even if the preference changed afterwards.
+            if (id != note.id || note.destination != null) {
+                val prior = client.getBounded(key, CoreStudyNote.MAX)
+                if (prior != null) return prior.body.contentEquals(body)
+            }
+            if (!allowed && (id != note.id || (note.destination != null && note.id in imported(client)))) {
                 throw DuplicateStudyWord()
             }
+            beforeUpload(id)
+            note.destination = id
+            return createOrConfirm(client, key, body, CoreStudyNote.MAX)
         }
-        // A lost acknowledgement is accepted even if the preference changed afterwards.
-        // If it wasn't delivered, both the latest duplicate policy and imports still apply.
-        if (!allowed && (destination != note.id || (note.destination != null && note.id in imported(client)))) {
-            throw DuplicateStudyWord()
-        }
-        beforeUpload(destination)
-        note.destination = destination
-        val confirmed = createOrConfirm(client, key, body, CoreStudyNote.MAX)
+        // Only a confirmed collision on the canonical key permits one new ID.
+        // An uncertain write always retries the journaled destination.
+        val confirmed = confirm(destination) || (allowed && destination == note.id && confirm(duplicateId()))
         remember(client, note.id)
         if (!confirmed) throw DuplicateStudyWord()
     }

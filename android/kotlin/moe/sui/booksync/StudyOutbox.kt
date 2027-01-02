@@ -22,7 +22,11 @@ internal data class StudyPending(val queued: Int = 0, val conflicts: Int = 0, va
  * an upload URL is ever stored. The destination is journaled by atomic rename before the first PUT.
  * All calls run on an IO dispatcher. One instance per app co-ordinates tap and worker delivery.
  */
-internal class StudyOutbox(private val root: File, private val mining: BookSyncMining) {
+internal class StudyOutbox(
+    private val root: File,
+    private val mining: BookSyncMining,
+    private val onQueuedBatchDelivery: suspend () -> Unit = {},
+) {
     private val flushLock = Mutex()
     val changes = MutableStateFlow(0L)
 
@@ -48,21 +52,27 @@ internal class StudyOutbox(private val root: File, private val mining: BookSyncM
 
     /** Returns true for a verified server save, false for a durably queued card. */
     suspend fun add(
-        client: HttpSyncKvTransport, note: StudyRecord, tryNow: Boolean = true,
+        client: HttpSyncKvTransport, note: StudyRecord, tryNow: Boolean = true, batch: Boolean = false,
+        onPersisted: (() -> Unit)? = null,
     ): Boolean {
         // Never wait behind an unavailable server or a worker before committing this tap.
         val send = tryNow && flushLock.tryLock()
         try {
-            val file = persist(requireNotNull(client.cacheIdentity), note)
+            val file = persist(requireNotNull(client.cacheIdentity), note, batch)
+            onPersisted?.invoke()
             if (!send) return false
-            return withTimeoutOrNull(2_500L) { deliver(client, file, note, immediate = true) } ?: false
+            // Timeout can race synchronous receipt verification and deletion.
+            // Keep a completed delivery even when the timeout discards its return value.
+            var saved = false
+            withTimeoutOrNull(2_500L) { saved = deliver(client, file, note, immediate = true) }
+            return saved
         } finally {
             if (send) flushLock.unlock()
             changes.update { it + 1 }
         }
     }
 
-    private fun persist(account: String, note: StudyRecord): File {
+    private fun persist(account: String, note: StudyRecord, batch: Boolean): File {
         require(note.id == studyNoteId(note.word) && note.v == 1 && note.destination == null)
         fun attached(field: String, mime: String) = note.media.any {
             it.mime == mime && it.data.isNotBlank() && it.name in note.fields[field].orEmpty()
@@ -73,7 +83,9 @@ internal class StudyOutbox(private val root: File, private val mining: BookSyncM
         require(bytes.size <= STUDY_NOTE_BYTES)
         val folder = directory(account)
         Files.createDirectories(folder.toPath())
-        val key = note.created.toString() + "-" + UUID.randomUUID() + "-" + CoreStudyNote.hash(bytes)
+        // Persist only the local origin marker. Leave IDs, wire data and old entries unchanged.
+        val origin = if (batch) "-batch-" else "-"
+        val key = note.created.toString() + origin + UUID.randomUUID() + "-" + CoreStudyNote.hash(bytes)
         val temp = folder.resolve("$key.tmp")
         return try {
             temp.outputStream().use { it.write(bytes); it.fd.sync() }
@@ -134,15 +146,25 @@ internal class StudyOutbox(private val root: File, private val mining: BookSyncM
             }
             file.moveTo(file.resolveSibling("$key.conflict"))
             return true
-        } catch (error: HttpSyncException) {
-            // Stop on an outage or auth failure. Isolate a rejection of this particular body.
-            if (immediate || error.httpCode !in setOf(400, 413, 422)) return false
+        } catch (_: RejectedStudyWrite) {
+            if (immediate) return false
             file.holdForRetry()
             return true
         } catch (_: Exception) {
             return false
         }
-        file.delete()
+        // The submitting batch handles immediate confirmations. Notify delayed
+        // deliveries only after a successful removal so retries cannot double-count.
+        if (!file.delete()) return false
+        if (!immediate && "-batch-" in key) {
+            try {
+                onQueuedBatchDelivery()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A local statistics failure cannot invalidate a confirmed write.
+            }
+        }
         return true
     }
 }

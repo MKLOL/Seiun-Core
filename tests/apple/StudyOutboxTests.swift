@@ -118,7 +118,8 @@ final class StudyOutboxTests: XCTestCase {
         XCTAssertEqual(busy.pending, 2)
         await client.configure(.online, imported: [card.id])
         for _ in 0..<100 {
-            if await queue.status(account: "a").conflicts == 1 { break }
+            let current = await queue.status(account: "a")
+            if current.conflicts == 1 && current.pending == 0 { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let held = await queue.flush(account: "a", using: client)

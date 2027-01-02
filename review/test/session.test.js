@@ -353,3 +353,82 @@ test('priority leaves reviews and unrelated decks untouched and works for newly 
  doc.newOrder.deck='mined'
  assert.deepEqual(ranked(),before.map(id=>id==='b'?'m-'+note.id:id==='m-'+note.id?'b':id))
 })
+test('one offline grade retires duplicate word priority immediately, across devices and until undo',async()=>{
+ const s=server(),doc=fixture()
+ doc.decks[0].name='Mining ig'
+ doc.decks[0].options.newLimit=2
+ doc.cards[0].word='ｶﾀ　ｶﾅ'
+ s.publish(doc)
+ const note={v:1,id:'a'.repeat(64),created:epoch,word:'カタカナ',deck:'Mining ig',media:[]}
+ const ids=['a','m-'+note.id,'b']
+ s.files.set('study/v1/notes/'+note.id,Buffer.from(JSON.stringify(note)))
+ s.files.set('study/v1/new-order',Buffer.from(JSON.stringify({v:1,deck:'mined',ids})))
+ const first=await connect(s.rpc(randomUUID())),second=await connect(s.rpc(randomUUID()))
+ const replay=data=>reconstruct(data.doc,data.notes,data.events,epoch+2)
+ const upcoming=m=>queue(m,m.decks[0],epoch+2).next.map(c=>c.id)
+ const model=replay(await first.sync())
+ assert.deepEqual(upcoming(model),ids.slice(0,2))
+ s.disconnect()
+ const grade=event('rate',{card:'a',rating:4},epoch)
+ await first.record(grade)
+ model.apply(grade)
+ assert.deepEqual(upcoming(model),['b'])
+ assert.equal(model.cards.get(ids[1]).reps,0)
+ assert.deepEqual(upcoming(replay(await first.snapshot())),['b'])
+ s.reconnect()
+ await first.sync()
+ assert.deepEqual(upcoming(replay(await second.sync())),['b'])
+ await first.record(event('undo',{target:grade.id},epoch+1))
+ await first.sync()
+ assert.deepEqual(upcoming(replay(await second.sync())),ids.slice(0,2))
+ first.close();second.close()
+})
+test('priority checks imported history and accepted grades in the ranked deck only',()=>{
+ const doc=fixture()
+ doc.decks.push({id:'other',name:'Other',options:{rollover:4}})
+ doc.cards.push(
+   {id:'d',word:'音',deckId:'mined',state:2,reps:2,due:epoch+10000,suspended:true},
+   {id:'e',word:'日',deckId:'other',state:2,reps:2,due:epoch+10000},
+   {id:'f',word:'水',deckId:'mined',state:0,reps:0,lapses:1,position:0})
+ doc.newOrder={v:1,deck:'mined',ids:['a','b','f']}
+ const stale=event('rate',{card:'b',rating:4,parent:'missing'},epoch)
+ const m=reconstruct(doc,[],[stale],epoch)
+ assert.deepEqual(m.conflicts,[stale])
+ assert.deepEqual(queue(m,m.decks[0],epoch).next.map(c=>c.id),['f','b','a'])
+})
+test('stalled ranking request preserves cached ranks and never holds required sync until transport timeout',{timeout:5000},async()=>{
+ const s=server(),rpc=s.rpc(randomUUID()),key='study/v1/new-order'
+ const first=await connect(rpc)
+ s.files.set(key,Buffer.from(JSON.stringify({v:1,deck:'mined',ids:['b']})))
+ await first.sync()
+ first.close()
+ s.files.set(key,Buffer.from(JSON.stringify({v:1,deck:'mined',ids:['a']})))
+ let reads=0
+ const delay=delayRead(rpc,'new-order')
+ const store=await connect((...args)=>{
+   if(args[1]===key)reads++
+   return delay.transport(...args)
+ })
+ const pending=store.sync()
+ await delay.started
+ const concurrent=store.sync()
+ for(const result of await Promise.all([pending,concurrent]))assert.deepEqual(result.doc.newOrder.ids,['b'])
+ assert.equal(reads,1)
+ delay.resume()
+ for(let i=0;i<20&&(await store.snapshot()).doc.newOrder.ids[0]!=='a';i++)await new Promise(r=>setTimeout(r,10))
+ assert.deepEqual((await store.snapshot()).doc.newOrder.ids,['a'])
+ store.close()
+})
+test('unseen suspended or buried cards become eligible only when live',()=>{
+ const doc=fixture()
+ doc.cards[2].position=5
+ doc.newOrder={v:1,deck:'mined',ids:['c']}
+ const m=reconstruct(doc,[],[],epoch)
+ const top=t=>queue(m,m.decks[0],t).next[0].id
+ assert.equal(top(epoch),'a')
+ m.apply(event('suspend',{card:'c',value:false},epoch))
+ assert.equal(top(epoch),'c')
+ m.apply(event('bury',{card:'c'},epoch))
+ assert.equal(top(epoch),'a')
+ assert.equal(top(epoch+86400000),'c')
+})

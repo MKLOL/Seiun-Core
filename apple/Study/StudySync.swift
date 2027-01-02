@@ -184,12 +184,22 @@ actor StudyOutbox {
 
     private let root: URL
     private let initialWait: Duration
+    private let onQueuedBatchDelivery: @MainActor @Sendable () -> Void
+    private nonisolated struct Drain: Sendable {
+        let client: any HttpSyncKvTransport
+        let isCurrent: @Sendable () async -> Bool
+        var retryHeld = false
+    }
+
     private var active = Set<String>()
+    private var requested: [String: Drain] = [:]
     private var waiting: [URL: CheckedContinuation<Result, Error>] = [:]
     private var cache: (account: String, date: Date, imported: Set<String>)?
 
     init(directory: URL = URL.applicationSupportDirectory.appendingPathComponent("StudyOutbox"),
-         initialWait: Duration = .milliseconds(800)) {
+         initialWait: Duration = .milliseconds(800),
+         onQueuedBatchDelivery: @escaping @MainActor @Sendable () -> Void = {}) {
+        self.onQueuedBatchDelivery = onQueuedBatchDelivery
         self.root = directory
         self.initialWait = initialWait
     }
@@ -216,7 +226,7 @@ actor StudyOutbox {
         return result
     }
 
-    private func persist(_ note: StudyNote, account: String) throws -> URL {
+    private func persist(_ note: StudyNote, account: String, batch: Bool) throws -> URL {
         guard !account.isEmpty, note.v == 1, !note.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               note.id == StudySync.identifier(note.word) else { throw StudySync.Failure.disallowed }
         let data = try JSONEncoder().encode(note)
@@ -228,7 +238,9 @@ actor StudyOutbox {
         flags.isExcludedFromBackup = true
         try directory.setResourceValues(flags)
         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let file = directory.appendingPathComponent("\(note.created)-\(UUID().uuidString)-\(hash).pending")
+        // Preserve origin across restarts without changing the note or its sync identity.
+        let origin = batch ? "-batch" : ""
+        let file = directory.appendingPathComponent("\(note.created)\(origin)-\(UUID().uuidString)-\(hash).pending")
         try data.write(to: file, options: .atomic)
         return file
     }
@@ -292,13 +304,24 @@ actor StudyOutbox {
         try await copy.save(using: client, allowDuplicates: true, isCurrent: isCurrent)
     }
 
+    /// A busy caller still returns promptly. The owner will re-list the
+    /// account using the latest session and preserve any explicit retry.
+    private func acquire(_ account: String, for request: Drain) -> Bool {
+        if active.insert(account).inserted { return true }
+        var next = request
+        if requested[account]?.retryHeld == true { next.retryHeld = true }
+        requested[account] = next
+        return false
+    }
+
     /// Acknowledges local storage promptly even if a request hangs. The actor
     /// continues delivery. If the app exits, the next flush uses the same file.
-    func submit(_ note: StudyNote, account: String, using client: HttpSyncKvTransport,
+    func submit(_ note: StudyNote, account: String, using client: HttpSyncKvTransport, batch: Bool = false,
                 isCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> Result {
         try Task.checkCancellation()
-        let file = try persist(note, account: account)
-        guard active.insert(account).inserted else { return Result(uploaded: false, allowDuplicates: nil) }
+        let file = try persist(note, account: account, batch: batch)
+        let request = Drain(client: client, isCurrent: isCurrent)
+        guard acquire(account, for: request) else { return Result(uploaded: false, allowDuplicates: nil) }
         return try await withCheckedThrowingContinuation { continuation in
             waiting[file] = continuation
             Task {
@@ -306,9 +329,9 @@ actor StudyOutbox {
                     try await Task.sleep(for: initialWait)
                     waiting.removeValue(forKey: file)?.resume(returning: Result(uploaded: false, allowDuplicates: nil))
                 }
-                _ = await deliver(file, note: note, account: account, client: client, isCurrent: isCurrent)
+                let proceed = await deliver(file, note: note, account: account, client: client, isCurrent: isCurrent)
                 timeout.cancel()
-                active.remove(account)
+                await drain(account, using: request, proceed: proceed)
             }
         }
     }
@@ -331,6 +354,11 @@ actor StudyOutbox {
             try await upload(note, file: &file, account: account, client: client, allowed: policy, isCurrent: isCurrent)
             try FileManager.default.removeItem(at: file)
             uploaded = true
+            // Immediate successes are counted by the submitting batch. For
+            // previously queued cards, removal is the single delivery boundary.
+            if waiting[original] == nil, original.lastPathComponent.contains("-batch-") {
+                await onQueuedBatchDelivery()
+            }
         } catch StudySync.Failure.duplicate {
             if waiting[original] != nil, (try? FileManager.default.removeItem(at: file)) != nil {
                 waiting.removeValue(forKey: original)?.resume(throwing: StudySync.Failure.duplicate)
@@ -355,17 +383,50 @@ actor StudyOutbox {
     @discardableResult
     func flush(account: String, using client: HttpSyncKvTransport, retryHeld: Bool = false,
                isCurrent: @escaping @Sendable () async -> Bool = { true }) async -> Status {
-        guard !account.isEmpty, active.insert(account).inserted else { return status(account: account) }
-        defer { active.remove(account) }
-        for file in files(account) where retryHeld || file.pathExtension == "pending" {
-            if Task.isCancelled { break }
-            guard let note = try? read(file) else {
-                _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
-                continue
-            }
-            if !(await deliver(file, note: note, account: account, client: client, isCurrent: isCurrent)) { break }
-        }
+        let request = Drain(client: client, isCurrent: isCurrent, retryHeld: retryHeld)
+        guard !account.isEmpty, !Task.isCancelled, acquire(account, for: request) else { return status(account: account) }
+        await drain(account, using: request)
         return status(account: account)
+    }
+
+    private func drain(_ account: String, using initial: Drain, proceed: Bool = true) async {
+        var request = initial
+        var canContinue = proceed
+        var attempted = Set<Substring>()
+        while true {
+            if canContinue && !Task.isCancelled {
+                for file in files(account) where request.retryHeld || file.pathExtension == "pending" {
+                    if Task.isCancelled { break }
+                    // Renaming a journal file to held or failed must not turn a
+                    // concurrent retry into a second attempt at the same card.
+                    guard attempted.insert(file.lastPathComponent.prefix { $0 != "." }).inserted else { continue }
+                    guard let note = try? read(file) else {
+                        _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
+                        continue
+                    }
+                    canContinue = await deliver(file, note: note, account: account,
+                                                client: request.client, isCurrent: request.isCurrent)
+                    if !canContinue { break }
+                }
+            }
+            if !canContinue, requested[account] != nil, !Task.isCancelled {
+                // An outage waits for the next external trigger. A new session
+                // for this same account can take over from a stale one.
+                if await request.isCurrent() { requested[account] = nil }
+                else { attempted.removeAll() }
+            }
+            // Consume the wake-up or relinquish ownership in one actor turn.
+            guard let next = requested.removeValue(forKey: account) else {
+                active.remove(account)
+                return
+            }
+            if Task.isCancelled {
+                Task { await drain(account, using: next) }
+                return
+            }
+            request = next
+            canContinue = true
+        }
     }
 }
 #endif

@@ -225,18 +225,26 @@ export async function connect(transport=request){
    return {total,missing:[...hashes]}
  }
  // Optional, read-only server order. Never stall grading on malformed ranking data.
+ let loadingOrder
  async function syncOrder(){
+   // Bound only the wait, not the optional download. A slow connection can
+   // still populate the next snapshot. Concurrent refreshes share the read.
+   loadingOrder??=refreshOrder().catch(()=>{}).finally(()=>{loadingOrder=null})
+   let timeout
+   try{
+     await Promise.race([loadingOrder,new Promise(resolve=>{timeout=setTimeout(resolve,1500)})])
+   }finally{clearTimeout(timeout)}
+ }
+ async function refreshOrder(){
    const previous=await db.get('meta','newOrder')
    let order
-   try{
-     const raw=await get('new-order')
-     if(raw){
-       if(raw.length>512*1024)return
-       order=JSON.parse(strFromU8(raw))
-       if(order.v!==1||typeof order.deck!=='string'||!Array.isArray(order.ids)||
-          order.ids.some(id=>typeof id!=='string'||id.length>80)||new Set(order.ids).size!==order.ids.length)return
-     }
-   }catch{return}
+   const raw=await get('new-order')
+   if(raw){
+     if(raw.length>512*1024)return
+     order=JSON.parse(strFromU8(raw))
+     if(order.v!==1||typeof order.deck!=='string'||!Array.isArray(order.ids)||
+        order.ids.some(id=>typeof id!=='string'||id.length>80)||new Set(order.ids).size!==order.ids.length)return
+   }
    const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
    if(equal(previous,order))return
    const tx=db.transaction('meta','readwrite')

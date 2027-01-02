@@ -90,6 +90,32 @@ function history(events){
  return {sorted,at,undone,losers}
 }
 
+const unstudied=c=>c.state===0&&!c.reps&&!c.lapses&&!c.lastReview&&!c.history?.length
+// Match the worker's normalized words. One accepted review retires the
+// priority of every copy in this deck, without changing any copy's schedule.
+function newCardPriority(order,cards){
+ if(!Array.isArray(order?.ids)||!order.ids.length)return
+ const ranks=new Map(),copies=new Map()
+ const key=c=>(c.word||'').normalize('NFKC').replace(/\s+/gu,'')
+ for(const [i,id] of order.ids.entries()){
+   const c=cards.get(id)
+   if(!c||c.deckId!==order.deck||!unstudied(c))continue
+   const word=key(c)
+   if(!word)continue
+   ranks.set(id,i)
+   if(!copies.has(word))copies.set(word,[])
+   copies.get(word).push(id)
+ }
+ function reviewed(c){
+   if(!ranks.size||c.deckId!==order.deck)return
+   const word=key(c)
+   for(const id of copies.get(word)||[])ranks.delete(id)
+   copies.delete(word)
+ }
+ for(const c of cards.values())if(!unstudied(c))reviewed(c)
+ return {ranks,reviewed}
+}
+
 export function reconstruct(collection,notes,events,now=Date.now()){
  const decks=collection.decks.map(d=>{
    // The first multi-deck import omitted the mining deck's after-reviews preference.
@@ -129,6 +155,7 @@ export function reconstruct(collection,notes,events,now=Date.now()){
      siblings.get(c.noteId).push(c.id)
    }
  }
+ const priority=newCardPriority(collection.newOrder,cards)
  const {sorted,at,undone,losers}=history(events)
  const settingsTime=new Map()
  const settingsKeys=changes=>changes.deckId?['order/'+changes.deckId]:Object.keys(changes)
@@ -193,6 +220,7 @@ export function reconstruct(collection,notes,events,now=Date.now()){
       if(d.options.suspendLeeches)next.suspended=true
     }
     cards.set(e.card,{...next,head:e.id,changedAt:at(e),buriedUntil:null})
+    if(c.state===0)priority?.reviewed(c)
     accepted.push(e)
  }
  for(const e of sorted)apply(e)
@@ -200,9 +228,7 @@ export function reconstruct(collection,notes,events,now=Date.now()){
  const days=new Map(decks.map(d=>[d.options.rollover,day(now,d.options.rollover)]))
  const offset=new Date(now).getTimezoneOffset()
  const expired=()=>new Date().getTimezoneOffset()!==offset||[...days].some(([hour,date])=>day(Date.now(),hour)!==date)
- const order=collection.newOrder
- const newRank=order&&Array.isArray(order.ids)?new Map(order.ids.map((id,i)=>[id,i])):null
- return {cards,decks,prefs,accepted,conflicts,apply,action,expired,newRank,rankedDeck:order?.deck}
+ return {cards,decks,prefs,accepted,conflicts,apply,action,expired,newRank:priority?.ranks,rankedDeck:collection.newOrder?.deck}
 }
 
 // Merge evenly spaced positions in each queue, preferring reviews on ties.
@@ -232,10 +258,16 @@ function shuffleKey(date,id){
 // have already been studied. Unknown words retain their relative order.
 function prioritize(fresh,{newRank,rankedDeck}){
  if(!newRank?.size)return fresh
- const eligible=c=>c.deckId===rankedDeck&&!c.reps
- const ranked=fresh.filter(eligible).sort((a,b)=>(newRank.get(a.id)??Infinity)-(newRank.get(b.id)??Infinity))
- let cursor=0
- return fresh.map(c=>eligible(c)?ranked[cursor++]:c)
+ const eligible=c=>c.deckId===rankedDeck&&unstudied(c)
+ const ranked=[],rest=[]
+ for(const c of fresh)if(eligible(c)){
+   if(newRank.has(c.id))ranked.push(c)
+   else rest.push(c)
+ }
+ if(!ranked.length)return fresh
+ ranked.sort((a,b)=>newRank.get(a.id)-newRank.get(b.id))
+ let i=0,j=0
+ return fresh.map(c=>eligible(c)?ranked[i++]??rest[j++]:c)
 }
 export function queue(model,d,now=Date.now()){
  const o=d.options,current=day(now,o.rollover)
