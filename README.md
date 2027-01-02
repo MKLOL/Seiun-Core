@@ -56,6 +56,22 @@ Deploy the Book Sync server before upgrading Seiun readers. A compatible server 
 
 Run `swift test` for the Apple fixtures. On Android, include `tests/book-sync/kotlin` in the host test source set and run the reader's sync tests. For Java use the Duo host suite, which builds [BookSyncHttpTest](tests/book-sync/BookSyncHttpTest.java) against org.json and tests the consumer adapters. The fixtures use fake responses or local servers.
 
+## Shared Study contract
+
+The two mobile reviewers pass each Book Sync read, listing and write to `sync.study-access` in
+[`src/sync.rs`](src/sync.rs). It checks the operation, key, cursor and event envelope and returns the maximum body
+size in bytes. The native adapters own the connection and send the original event bytes so an exact retry
+can confirm a lost receipt. The protocol never needs an account token in the web view or in the rule.
+
+Change [the contract examples](fixtures/study/bridge.json) with the rule. Rust, the Android bridge,
+the private iOS bridge and the standalone Python host run these cases. The Python host works without a Rust install.
+Card creation, receipts and the durable outbox stay native and work without opening the reviewer.
+
+When changing the web reviewer, run `npm ci`, `npm run build`, `npm test`, `npm run check:bundle` and
+`python3 -m unittest discover -s test` from `review/`. Commit the generated page with its sources.
+The bundle check compares a fresh build without rewriting the pinned page. Android packages it directly.
+Xcode generates a Swift source in the target's build directory. Only private builds compile the page.
+
 ## Use it
 
 Add the repository as a submodule and pin a commit:
@@ -80,6 +96,7 @@ first result's matched text for the highlight. Typed searches and links inside d
    ```bash
    cargo test --locked
    swift test
+   swift test -Xswiftc -DSEIUN_PRIVATE_STUDY
    python3 tests/test_consumer_updates.py
    python3 tests/test_tap_tools.py
    ```
@@ -88,6 +105,15 @@ first result's matched text for the highlight. Typed searches and links inside d
    [the replay tools](tools/tap-boundaries) for measuring a new set of weights.
 3. Push the commit, then update the pinned commit in each app. `tools/update-consumers.py` can do this for several
    checkouts at once.
+
+After committing both app pins, run the following from the Core checkout at the intended revision.
+
+```bash
+python3 tools/update-consumers.py --verify-pins /path/to/seiun-android /path/to/seiun-ios
+```
+
+This offline check compares each committed pin, staged pin and local checkout with the target commit.
+Use `--check` separately when checking whether an update can be applied.
 
 ## Streak history
 

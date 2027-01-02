@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Stage one committed core version in each consumer, leaving unrelated edits alone."""
 import argparse
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,16 +30,74 @@ def published(revision):
                               stderr=subprocess.DEVNULL).returncode == 0
 
 
+def locate(consumer):
+    app = consumer.resolve()
+    if not app.is_dir():
+        raise ValueError(f"Missing consumer {app}. Correct the local sui.consumer registration.")
+    root = Path(git(app, "rev-parse", "--show-toplevel"))
+    config = git(root, "config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.url$")
+    matches = []
+    for line in config.splitlines():
+        key, url = line.split(maxsplit=1)
+        # Existing consumers can still use the original repository name.
+        repository = url.rstrip("/").removesuffix(".git").split("/")[-1]
+        if repository not in {"Seiun-Core", "Sui-Study-Core"}:
+            continue
+        path = git(root, "config", "-f", ".gitmodules", "--get", key[:-3] + "path")
+        if (root / path).is_relative_to(app):
+            matches.append(root / path)
+    if len(matches) != 1:
+        raise ValueError(f"Expected one Seiun-Core submodule under {app}, found {len(matches)}")
+    module = matches[0]
+    if not (module / ".git").exists():
+        raise ValueError(f"Initialize the submodule at {module} first")
+    return root, module
+
+
+def verify_pins(consumers, revision):
+    failed = False
+    for consumer in consumers:
+        try:
+            root, module = locate(consumer)
+            path = str(module.relative_to(root))
+            committed = git(root, "--literal-pathspecs", "ls-tree", "HEAD", "--", path)
+            staged = git(root, "--literal-pathspecs", "ls-files", "--stage", "--", path)
+            checkout = git(module, "rev-parse", "HEAD")
+            problems = []
+            if not committed.startswith(f"160000 commit {revision}\t"):
+                problems.append("committed gitlink")
+            if not staged.startswith(f"160000 {revision} 0\t"):
+                problems.append("index gitlink")
+            if checkout != revision:
+                problems.append("checkout HEAD")
+            if git(module, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+                problems.append("dirty checkout")
+            if problems:
+                raise ValueError(", ".join(problems))
+            print(f"{revision[:12]}  {module}")
+        except (ValueError, subprocess.CalledProcessError) as error:
+            failed = True
+            reason = str(error) if isinstance(error, ValueError) else "cannot read Git metadata"
+            print(f"{consumer}: expected clean Core {revision[:12]}, failed: {reason}", file=sys.stderr)
+    if failed:
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("consumers", nargs="*", type=Path, help="application directories")
     parser.add_argument("--revision", default="HEAD")
-    parser.add_argument("--publish", action="store_true",
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish", action="store_true",
                         help="After local validation, fast-forward origin/main before staging pins")
-    parser.add_argument("--check", action="store_true", help="Validate all consumers without updating them")
+    mode.add_argument("--check", action="store_true",
+                      help="Preflight an update, allowing older pins that can advance to the revision")
+    mode.add_argument("--verify-pins", action="store_true",
+                      help="Offline check of committed and staged pins and clean checkouts at the revision")
     args = parser.parse_args()
-    if args.publish and args.check:
-        parser.error("--publish and --check are mutually exclusive")
+    if args.verify_pins:
+        # A partial clone may otherwise fetch objects implicitly, even for rev-parse.
+        os.environ.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_OPTIONAL_LOCKS="0")
     if args.consumers:
         consumers = args.consumers
     else:
@@ -47,30 +107,17 @@ def main():
     if not consumers:
         parser.error("Pass application directories or configure sui.consumer in the library checkout.")
     revision = git(CORE, "rev-parse", "--verify", args.revision + "^{commit}")
+    if args.verify_pins:
+        verify_pins(consumers, revision)
+        return
     if args.publish and revision != git(CORE, "rev-parse", "--verify", "refs/heads/main"):
         parser.error("--publish can only publish the local main branch. Merge the revision first.")
     targets = []
     for consumer in consumers:
-        app = consumer.resolve()
-        if not app.is_dir():
-            parser.error(f"Missing consumer {app}. Correct the local sui.consumer registration.")
-        root = Path(git(app, "rev-parse", "--show-toplevel"))
-        config = git(root, "config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.url$")
-        matches = []
-        for line in config.splitlines():
-            key, url = line.split(maxsplit=1)
-            # Existing consumers can still use the original repository name.
-            repository = url.rstrip("/").removesuffix(".git").split("/")[-1]
-            if repository not in {"Seiun-Core", "Sui-Study-Core"}:
-                continue
-            path = git(root, "config", "-f", ".gitmodules", "--get", key[:-3] + "path")
-            if (root / path).is_relative_to(app):
-                matches.append(root / path)
-        if len(matches) != 1:
-            parser.error(f"Expected one Seiun-Core submodule under {app}, found {len(matches)}")
-        module = matches[0]
-        if not (module / ".git").exists():
-            parser.error(f"Initialize the submodule at {module} first")
+        try:
+            root, module = locate(consumer)
+        except ValueError as error:
+            parser.error(str(error))
         if git(module, "status", "--porcelain"):
             parser.error(f"Commit or stash local changes in {module} first")
         if git(module, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD":

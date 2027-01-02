@@ -1,0 +1,59 @@
+name: Seiun Core
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: Rust rules and consumer pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable test --locked
+      - run: python3 tests/test_consumer_updates.py
+
+  reviewer:
+    name: Shared reviewer and shipped page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: review
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check:bundle
+      - run: npm test
+      - run: python3 -m unittest discover -s test
+
+  native:
+    name: Apple builds and Java parity
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: swift test
+      # Both the Study bridge and its tests are private-build only.
+      - run: swift test -Xswiftc -DSEIUN_PRIVATE_STUDY
+      - run: python3 tests/test_anki_fields.py
+      - run: python3 tests/test_tap_tools.py
