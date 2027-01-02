@@ -15,10 +15,14 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import moe.sui.anki.StudyNote as CoreStudyNote
 
+internal data class StudyConflict(val id: String, val word: String)
+
 internal data class StudyPending(
     val queued: Int = 0, val conflicts: Int = 0, val failed: Int = 0,
-    val conflictWords: List<String> = emptyList(), val failedWords: List<String> = emptyList(),
-)
+    val heldDuplicates: List<StudyConflict> = emptyList(), val failedWords: List<String> = emptyList(),
+) {
+    val conflictWords get() = heldDuplicates.map { it.word }
+}
 
 /**
  * One complete note per file in application-private, non-backed-up storage. Neither a token nor
@@ -49,10 +53,22 @@ internal class StudyOutbox(
         val conflicts = files.count { it.extension == "conflict" }
         // Loading the full journal also decodes media. Only inspect the few held
         // entries shown on screen, never the whole backlog during recovery.
-        fun words(type: String) = if (!includeWords) emptyList() else
-            files.asSequence().filter { it.extension == type }.sortedBy { it.name }.take(3)
-                .mapNotNull { runCatching { read(it).word }.getOrNull() }.toList()
-        return StudyPending(queued, conflicts, files.size - queued - conflicts, words("conflict"), words("failed"))
+        fun shown(type: String) = files.asSequence().filter { includeWords && it.extension == type }
+            .sortedBy { it.name }.take(3)
+        val held = shown("conflict").mapNotNull { file ->
+            runCatching { StudyConflict(file.name, read(file).word) }.getOrNull()
+        }.toList()
+        val failed = shown("failed").mapNotNull { runCatching { read(it).word }.getOrNull() }.toList()
+        return StudyPending(queued, conflicts, files.size - queued - conflicts, held, failed)
+    }
+
+    // Match an existing entry in the selected account, never construct a path from UI input.
+    suspend fun discardConflict(account: String, item: StudyConflict): Boolean = flushLock.withLock {
+        val file = entries(account).firstOrNull { it.extension == "conflict" && it.name == item.id }
+            ?: return@withLock false
+        if (runCatching { read(file).word }.getOrNull() != item.word || !file.delete()) return@withLock false
+        changes.update { it + 1 }
+        true
     }
 
     private fun File.moveTo(target: File): File {
@@ -110,12 +126,13 @@ internal class StudyOutbox(
         val account = requireNotNull(client.cacheIdentity)
         var files = entries(account).filter { retryConflicts || it.extension == "pending" }
         while (files.isNotEmpty()) {
-            try {
-                for (file in files.sortedBy { it.name }) {
+            for (file in files.sortedBy { it.name }) {
+                try {
                     if (!restoreAndDeliver(client, file)) return@withLock false
+                } finally {
+                    // A slow next upload must not hide the previous receipt.
+                    changes.update { it + 1 }
                 }
-            } finally {
-                changes.update { it + 1 }
             }
             // An add is durable even while this worker owns the lock. Drain new
             // arrivals before releasing it. Never reattempt a held card here.

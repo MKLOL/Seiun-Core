@@ -7,6 +7,8 @@ import XCTest
 private actor JournalServer: HttpSyncKvTransport {
     enum Mode { case offline, online, loseReply, falseReceipt, reject, stalled, rejectRead }
     var mode: Mode = .offline
+    var holdPolicyAfter: Int?
+    func stallPolicy(after count: Int) { holdPolicyAfter = count }
     var paused: Bool { stalled != nil }
     var duplicates = false
     var rejection = 413
@@ -30,7 +32,12 @@ private actor JournalServer: HttpSyncKvTransport {
         if mode == .stalled { await withCheckedContinuation { stalled = $0 } }
         let value: Data?
         switch key {
-        case StudySync.duplicates: value = try JSONEncoder().encode(duplicates)
+        case StudySync.duplicates:
+            value = try JSONEncoder().encode(duplicates)
+            if let remaining = holdPolicyAfter {
+                holdPolicyAfter = remaining > 0 ? remaining - 1 : nil
+                if remaining == 0 { await withCheckedContinuation { stalled = $0 } }
+            }
         case "study/v1/known": value = try JSONEncoder().encode(imported)
         default: value = notes[key]
         }
@@ -90,6 +97,44 @@ final class StudyOutboxTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(StudyNote.self, from: XCTUnwrap(stored[key])), card)
         let writes = await client.puts
         XCTAssertEqual(writes, [key])
+    }
+
+    func testRetryDuringDrainOnlyRevisitsTheDuplicateAlreadyHeldAtTheTap() async throws {
+        let queue = StudyOutbox(directory: root()), client = JournalServer()
+        let first = note("海", created: 1), second = note("山", created: 2)
+        for item in [first, second] { _ = try await queue.submit(item, account: "a", using: client) }
+        let known = [first.id, second.id]
+        await client.configure(.online, imported: known)
+        await client.stallPolicy(after: 1)
+        let drain = Task { await queue.flush(account: "a", using: client) }
+        for _ in 0..<200 {
+            if await client.paused { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let paused = await client.paused
+        XCTAssertTrue(paused)
+        let tap = await queue.flush(account: "a", using: client, retryHeld: true)
+        XCTAssertEqual(tap.conflictWords, ["海"])
+        // A normal wakeup cannot erase the pending manual request.
+        _ = await queue.flush(account: "a", using: client)
+        await client.configure(.online, duplicates: true, imported: known)
+        let after = await drain.value
+        XCTAssertEqual(after.conflictWords, ["山"])
+        let saved = await client.notes
+        XCTAssertEqual(saved.count, 1)
+        let delivered = try JSONDecoder().decode(StudyNote.self, from: XCTUnwrap(saved.values.first))
+        XCTAssertEqual(delivered.word, "海")
+        XCTAssertNotEqual(delivered.id, first.id)
+        let conflict = try XCTUnwrap(after.duplicates.first)
+        do {
+            try await queue.discardConflict(conflict, account: "b")
+            XCTFail("Cannot discard another account’s card")
+        } catch StudySync.Failure.disallowed {}
+        try await queue.discardConflict(conflict, account: "a")
+        let cleared = await queue.status(account: "a")
+        XCTAssertEqual(cleared, .init())
+        let writes = await client.puts
+        XCTAssertEqual(writes.count, 1)
     }
 
     func testLostReceiptReusesOriginalDestinationEvenAfterPolicyChange() async throws {

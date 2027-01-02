@@ -174,11 +174,17 @@ actor StudyOutbox {
         let allowDuplicates: Bool?
     }
 
+    nonisolated struct Conflict: Equatable, Identifiable, Sendable {
+        let id: String
+        let word: String
+    }
+
     nonisolated struct Status: Equatable, Sendable {
         var pending = 0
-        var conflictWords: [String] = []
+        var duplicates: [Conflict] = []
+        var conflictWords: [String] { duplicates.map(\.word) }
         var failedWords: [String] = []
-        var conflicts: Int { conflictWords.count }
+        var conflicts: Int { duplicates.count }
         var failed: Int { failedWords.count }
     }
 
@@ -188,10 +194,11 @@ actor StudyOutbox {
     private nonisolated struct Drain: Sendable {
         let client: any HttpSyncKvTransport
         let isCurrent: @Sendable () async -> Bool
-        var retryHeld = false
+        var held = Set<URL>()
     }
 
     private var active = Set<String>()
+    private var delivering = Set<URL>()
     private var requested: [String: Drain] = [:]
     private var waiting: [URL: CheckedContinuation<Result, Error>] = [:]
     private var cache: (account: String, date: Date, imported: Set<String>)?
@@ -219,11 +226,18 @@ actor StudyOutbox {
         for file in files(account) {
             switch file.pathExtension {
             case "pending": result.pending += 1
-            case "conflict": result.conflictWords.append((try? read(file).word) ?? "")
+            case "conflict": result.duplicates.append(Conflict(id: file.lastPathComponent, word: (try? read(file).word) ?? ""))
             default: result.failedWords.append((try? read(file).word) ?? "")
             }
         }
         return result
+    }
+
+    /// Discard one verified local duplicate. Never remove pending or failed cards.
+    func discardConflict(_ item: Conflict, account: String) throws {
+        guard let file = files(account).first(where: { $0.pathExtension == "conflict" && $0.lastPathComponent == item.id }),
+              !delivering.contains(file), try read(file).word == item.word else { throw StudySync.Failure.disallowed }
+        try FileManager.default.removeItem(at: file)
     }
 
     private func persist(_ note: StudyNote, account: String, batch: Bool) throws -> URL {
@@ -309,7 +323,7 @@ actor StudyOutbox {
     private func acquire(_ account: String, for request: Drain) -> Bool {
         if active.insert(account).inserted { return true }
         var next = request
-        if requested[account]?.retryHeld == true { next.retryHeld = true }
+        if let previous = requested[account] { next.held.formUnion(previous.held) }
         requested[account] = next
         return false
     }
@@ -340,6 +354,8 @@ actor StudyOutbox {
     // caller has already seen "queued", keep the card for an explicit retry.
     private func deliver(_ original: URL, note: StudyNote, account: String, client: HttpSyncKvTransport,
                          isCurrent: @escaping @Sendable () async -> Bool) async -> Bool {
+        delivering.insert(original)
+        defer { delivering.remove(original) }
         var file = original
         var allowed: Bool?
         var uploaded = false
@@ -383,7 +399,12 @@ actor StudyOutbox {
     @discardableResult
     func flush(account: String, using client: HttpSyncKvTransport, retryHeld: Bool = false,
                isCurrent: @escaping @Sendable () async -> Bool = { true }) async -> Status {
-        let request = Drain(client: client, isCurrent: isCurrent, retryHeld: retryHeld)
+        var request = Drain(client: client, isCurrent: isCurrent)
+        if retryHeld {
+            // Retry only cards that were already held at the tap. An in-flight
+            // write that subsequently fails must not be attempted twice.
+            request.held = Set(files(account).filter { $0.pathExtension != "pending" && !delivering.contains($0) })
+        }
         guard !account.isEmpty, !Task.isCancelled, acquire(account, for: request) else { return status(account: account) }
         await drain(account, using: request)
         return status(account: account)
@@ -395,11 +416,11 @@ actor StudyOutbox {
         var attempted = Set<Substring>()
         while true {
             if canContinue && !Task.isCancelled {
-                for file in files(account) where request.retryHeld || file.pathExtension == "pending" {
+                for file in files(account) where request.held.contains(file) || file.pathExtension == "pending" {
                     if Task.isCancelled { break }
-                    // Renaming a journal file to held or failed must not turn a
-                    // concurrent retry into a second attempt at the same card.
-                    guard attempted.insert(file.lastPathComponent.prefix { $0 != "." }).inserted else { continue }
+                    // A previous pending attempt must not swallow a later explicit retry.
+                    let firstAttempt = attempted.insert(file.lastPathComponent.prefix { $0 != "." }).inserted
+                    guard firstAttempt || request.held.contains(file) else { continue }
                     guard let note = try? read(file) else {
                         _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
                         continue
