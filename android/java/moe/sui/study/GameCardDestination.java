@@ -13,7 +13,9 @@ import android.widget.TextView;
 import moe.sui.anki.StudyNote;
 
 /** Local, per-login card destination shared by the two Android game readers. */
+@android.annotation.SuppressLint("ViewConstructor") // Programmatic only. The reader supplies the login provider.
 public final class GameCardDestination extends RadioGroup {
+    /** Non-secret login identifier (the reader hashes its encrypted file), never the token. */
     public interface Login { String credential(Context app); }
     public interface Token { String read(Context app); }
     public interface Result { void resolved(boolean bookSync, String error); }
@@ -68,12 +70,13 @@ public final class GameCardDestination extends RadioGroup {
 
     @Override protected void onVisibilityChanged(View changed, int visibility) {
         super.onVisibilityChanged(changed, visibility);
-        if (login != null && visibility == VISIBLE) refresh();
+        // Construction can dispatch visibility changes before all the choices exist.
+        if (account != null && visibility == VISIBLE) refresh();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (focused) refresh();
+        if (account != null && focused) refresh();
     }
 
     public void save() {
