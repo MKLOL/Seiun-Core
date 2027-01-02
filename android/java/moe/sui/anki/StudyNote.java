@@ -38,7 +38,8 @@ public final class StudyNote {
     private String pendingEtag;
     private final JSONObject note;
     private final JSONObject fields;
-    private final JSONArray media = new JSONArray();
+    private final JSONArray media;
+    private byte[] frozen;
 
     /** Platform-specific because Android 21 through 25 do not have java.util.Base64. */
     @FunctionalInterface public interface Encoder { String encode(byte[] bytes); }
@@ -70,11 +71,31 @@ public final class StudyNote {
         word = normalize(word);
         if (word.isEmpty()) throw new IOException("Choose a word before adding a card.");
         this.fields = fields;
+        media = new JSONArray();
         expressionId = id = hash(word.getBytes(StandardCharsets.UTF_8));
         note = new JSONObject().put("v", 1).put("id", id).put("created", System.currentTimeMillis())
                 .put("deck", deck).put("model", model).put("source", source).put("word", word)
                 .put("reading", reading == null ? "" : reading).put("meaning", meaning).put("sentence", sentence)
                 .put("fields", fields).put("media", media);
+    }
+
+    /** A prepared record always replays the exact UTF-8 body and ID journaled before PUT. */
+    StudyNote(byte[] bytes, boolean prepared) throws IOException, JSONException {
+        note = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+        fields = note.getJSONObject("fields");
+        media = note.getJSONArray("media");
+        expressionId = id(note.getString("word"));
+        id = note.getString("id");
+        if (note.getInt("v") != 1 || !id.matches("[a-f0-9]{64}") || (!prepared && !id.equals(expressionId)))
+            throw new IOException("Invalid queued card.");
+        frozen = bytes;
+        if (prepared) pendingEtag = "sha256:" + hash(bytes);
+    }
+
+    byte[] payload() throws IOException {
+        byte[] bytes = frozen != null ? frozen : note.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX) throw new IOException(TOO_LARGE);
+        return bytes;
     }
 
     public static String meaning(List<String> definitions) {
@@ -149,6 +170,26 @@ public final class StudyNote {
         } finally { c.disconnect(); }
     }
 
+    /** Query the library, excluding all bookmarks. Older game builds do not bundle BookSyncRecords. */
+    public static String library(String token) throws IOException, JSONException {
+        String last = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        HttpURLConnection c = request(token, "GET", "reader-bookmarks?after=" + last);
+        try {
+            int status = c.getResponseCode();
+            if (status != 200) throw failure(status);
+            try (InputStream input = c.getInputStream()) {
+                String body = new String(BookSyncHttp.readLimited(input, 65536), StandardCharsets.UTF_8);
+                String library = new JSONObject(body).getString("library");
+                if (!library.matches("[0-9a-f]{64}")) throw new IOException(SIGN_IN);
+                return library;
+            }
+        } finally { c.disconnect(); }
+    }
+
+    static final class Rejected extends IOException {
+        Rejected(int status) { super(status == 413 ? TOO_LARGE : "Book Sync rejected this card."); }
+    }
+
     private static IOException failure(int status) {
         return new IOException(status == 401 || status == 403 ? SIGN_IN : status == 413 ? TOO_LARGE : RETRY);
     }
@@ -218,46 +259,68 @@ public final class StudyNote {
      * Retrying this same instance reuses the chosen ID, including a permitted second copy.
      */
     public synchronized boolean send(String token) throws IOException, JSONException {
-        if (token == null) throw new IOException(SIGN_IN);
-        if (id.equals(expressionId)) {
-            // Resolve an uncertain first write at its original key before considering a second copy.
-            if (pendingEtag != null) return create(token);
-            if (!imported(token) && create(token)) return true;
-            if (!duplicatesAllowed(token)) return false;
-            id = hash((expressionId + ":" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
-            note.put("id", id);
-        } else if (!duplicatesAllowed(token)) {
-            return false;
-        }
-        return create(token);
+        return send(token, bytes -> {});
     }
 
-    private boolean create(String token) throws IOException, JSONException {
-        String suffix = "notes/" + id;
-        HttpURLConnection check = open(token, "GET", suffix);
+    interface Journal { void prepare(byte[] bytes) throws IOException; }
+
+    synchronized boolean send(String token, Journal journal) throws IOException, JSONException {
+        if (token == null) throw new IOException(SIGN_IN);
+        if (pendingEtag != null) {
+            Boolean prior = existing(token);
+            if (prior != null) return prior;
+            // The destination was fixed but not committed. Recheck the latest policy.
+            if ((!id.equals(expressionId) || imported(token)) && !duplicatesAllowed(token)) return false;
+            return put(token, journal);
+        }
+        if (id.equals(expressionId) && !imported(token) && existing(token) == null && put(token, journal)) return true;
+        if (!duplicatesAllowed(token)) return false;
+        if (id.equals(expressionId)) {
+            id = hash((expressionId + ":" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
+            note.put("id", id);
+            frozen = null;
+        }
+        return existing(token) == null && put(token, journal);
+    }
+
+    // Null means absent. Only the identical payload may confirm a previously attempted write.
+    private Boolean existing(String token) throws IOException {
+        HttpURLConnection check = open(token, "GET", "notes/" + id);
         try {
             int status = check.getResponseCode();
-            if (status == 200) {
-                String etag = check.getHeaderField("ETag");
-                return pendingEtag != null && (pendingEtag.equals(etag) || ('"'+pendingEtag+'"').equals(etag));
+            if (status == 404) return null;
+            if (status != 200) throw failure(status);
+            if (pendingEtag == null) return false;
+            String etag = check.getHeaderField("ETag");
+            if (pendingEtag.equals(etag) || ('"'+pendingEtag+'"').equals(etag)) return true;
+            try (InputStream input = check.getInputStream()) {
+                return pendingEtag.equals("sha256:" + hash(BookSyncHttp.readLimited(input, MAX)));
             }
-            if (status != 404) throw failure(status);
         } finally { check.disconnect(); }
-        byte[] bytes = note.toString().getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX) throw new IOException(TOO_LARGE);
+    }
+
+    private boolean put(String token, Journal journal) throws IOException, JSONException {
+        String suffix = "notes/" + id;
+        byte[] bytes = payload();
+        if (pendingEtag == null) {
+            journal.prepare(bytes);
+            frozen = bytes;
+            pendingEtag = "sha256:" + hash(bytes);
+        }
         HttpURLConnection put = open(token, "PUT", suffix);
         try {
             put.setDoOutput(true);
             put.setRequestProperty("If-None-Match", "*");
             put.setRequestProperty("Content-Type", "application/json");
             put.setFixedLengthStreamingMode(bytes.length);
-            pendingEtag = "sha256:" + hash(bytes);
             try (OutputStream out = put.getOutputStream()) { out.write(bytes); }
             int status = put.getResponseCode();
             if (status == 409 || status == 412) {
+                if (Boolean.TRUE.equals(existing(token))) return true;
                 pendingEtag = null;
                 return false;
             }
+            if (status == 400 || status == 413 || status == 422) throw new Rejected(status);
             if (status != 200) throw failure(status);
             try (InputStream input = put.getInputStream()) {
                 JSONObject receipt = new JSONObject(new String(BookSyncHttp.readLimited(input, 65536), StandardCharsets.UTF_8));
