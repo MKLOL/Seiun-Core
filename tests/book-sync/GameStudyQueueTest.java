@@ -16,7 +16,7 @@ public final class GameStudyQueueTest {
     private static final GameStudyQueue.Session OK = () -> "fixture-only";
     private static final GameStudyQueue.Session OFFLINE = () -> { throw new IOException("offline"); };
     private static int puts;
-    private static boolean loseReceipt, conflictAfterCommit;
+    private static boolean loseReceipt, conflictAfterCommit, disconnectBeforeCommit, failRead;
     private static class Mock extends HttpURLConnection {
         final ByteArrayOutputStream request = new ByteArrayOutputStream();
         byte[] response;
@@ -31,12 +31,17 @@ public final class GameStudyQueueTest {
             assert "Bearer fixture-only".equals(getRequestProperty("Authorization"));
             String path = url.getPath();
             if (getRequestMethod().equals("GET")) {
+                if (failRead) { failRead = false; throw new IOException("ambiguous read"); }
                 response = server.get(path);
                 return response == null ? 404 : 200;
             }
             assert "*".equals(getRequestProperty("If-None-Match"));
             assert !server.containsKey(path) : "The client replaced an existing card.";
             byte[] body = request.toByteArray();
+            if (disconnectBeforeCommit) {
+                disconnectBeforeCommit = false;
+                throw new IOException("disconnected before commit");
+            }
             server.put(path, body);
             puts++;
             if (loseReceipt) { loseReceipt = false; throw new IOException("lost receipt"); }
@@ -53,6 +58,61 @@ public final class GameStudyQueueTest {
         note.attach(new byte[]{-1,-40,-1,0}, false, Base64.getEncoder()::encodeToString);
         note.attach(new byte[]{0,0,0,8,102,116,121,112}, true, Base64.getEncoder()::encodeToString);
         return note;
+    }
+
+    private static void manualConflict(File root, String word, boolean imported, boolean sameReceipt) throws Exception {
+        GameStudyQueue queue = new GameStudyQueue(root, OWNER);
+        server.remove(PREFIX + "duplicates");
+        int before = puts;
+        StudyNote local = note(word);
+        String key = PREFIX + "notes/" + local.id();
+        disconnectBeforeCommit = true;
+        assert queue.add(local, OK) == GameStudyQueue.Result.QUEUED;
+        assert !server.containsKey(key) && puts == before;
+        byte[] remote = new JSONObject(new String(local.payload(), StandardCharsets.UTF_8))
+                .put("sentence", "another device").toString().getBytes(StandardCharsets.UTF_8);
+        if (imported) server.put(PREFIX + "known", ("[\"" + local.id() + "\"]").getBytes(StandardCharsets.UTF_8));
+        else server.put(key, remote);
+
+        // A manual flush that also visits ordinary pending files may not rekey them.
+        server.put(PREFIX + "duplicates", "true".getBytes(StandardCharsets.UTF_8));
+        assert queue.flush(OK, true).conflicts == 1 && puts == before;
+        assert queue.flush(OK, false).conflicts == 1 && puts == before;
+        server.remove(PREFIX + "duplicates");
+        assert queue.flush(OK, true).conflicts == 1 && puts == before;
+        server.put(PREFIX + "duplicates", "true".getBytes(StandardCharsets.UTF_8));
+        failRead = true;
+        assert queue.flush(OK, true).pending == 1 && puts == before;
+        assert queue.flush(OK, false).conflicts == 1 && puts == before;
+        if (sameReceipt) {
+            server.put(key, local.payload());
+            assert queue.flush(OK, true).empty() && puts == before;
+        } else {
+            Set<String> prior = new HashSet<>(server.keySet());
+            loseReceipt = true;
+            assert queue.flush(OK, true).pending == 1 && puts == before + 1;
+            Set<String> created = new HashSet<>(server.keySet());
+            created.removeAll(prior);
+            assert created.size() == 1;
+            String alternate = created.iterator().next();
+            JSONObject uploaded = new JSONObject(new String(server.get(alternate), StandardCharsets.UTF_8));
+            assert !key.equals(alternate) && alternate.equals(PREFIX + "notes/" + uploaded.getString("id"));
+            assert uploaded.getString("word").equals(word);
+            assert uploaded.getJSONArray("media").toString().equals(local.json().getJSONArray("media").toString());
+            assert imported ? !server.containsKey(key) : Arrays.equals(remote, server.get(key));
+            if (imported) {
+                // A secondary ID chosen and journaled before a lost reply must never move again.
+                byte[] original = server.put(alternate, remote);
+                assert new GameStudyQueue(root, OWNER).flush(OK, false).conflicts == 1;
+                assert queue.flush(OK, true).conflicts == 1 && puts == before + 1;
+                server.put(alternate, original);
+                assert queue.flush(OK, true).empty() && puts == before + 1;
+            } else {
+                assert new GameStudyQueue(root, OWNER).flush(OK, false).empty() && puts == before + 1;
+            }
+        }
+        server.remove(PREFIX + "known");
+        server.remove(PREFIX + "duplicates");
     }
 
     private static void exercise(File root) throws Exception {
@@ -92,6 +152,9 @@ public final class GameStudyQueueTest {
         assert Arrays.equals(duplicate.payload(), server.get(PREFIX + "notes/" + duplicate.id()));
         conflictAfterCommit = true;
         assert first.add(note("空"), OK) == GameStudyQueue.Result.SAVED && puts == 4;
+        manualConflict(root, "歌", false, false);
+        manualConflict(root, "絵", true, false);
+        manualConflict(root, "星", false, true);
         assert first.add(note("氷"), OFFLINE) == GameStudyQueue.Result.QUEUED;
         File folder = new File(root, "game-study-outbox/" + OWNER);
         File pending = folder.listFiles((dir, name) -> name.endsWith(".pending"))[0];
@@ -99,8 +162,8 @@ public final class GameStudyQueueTest {
         Files.write(pending.toPath(), new byte[]{0});
         assert first.add(note("棚"), OFFLINE) == GameStudyQueue.Result.QUEUED;
         GameStudyQueue.Status status = first.flush(OK, false);
-        assert status.pending == 0 && status.failed == 1 && puts == 5;
-        System.out.println("PASS offline queue, account isolation, automatic route, media, duplicate policy, lost acknowledgements and corrupt record isolation");
+        assert status.pending == 0 && status.failed == 1 && puts == 7;
+        System.out.println("PASS offline queue and manual conflicts, imported words, unchanged receipts, ambiguous reads and lost acknowledgements");
     }
 
     public static void main(String[] args) throws Exception {

@@ -259,26 +259,31 @@ public final class StudyNote {
      * Retrying this same instance reuses the chosen ID, including a permitted second copy.
      */
     public synchronized boolean send(String token) throws IOException, JSONException {
-        return send(token, bytes -> {});
+        return send(token, bytes -> {}, false);
     }
 
     interface Journal { void prepare(byte[] bytes) throws IOException; }
 
-    synchronized boolean send(String token, Journal journal) throws IOException, JSONException {
+    synchronized boolean send(String token, Journal journal, boolean retryConflict) throws IOException, JSONException {
         if (token == null) throw new IOException(SIGN_IN);
         if (pendingEtag != null) {
             Boolean prior = existing(token);
-            if (prior != null) return prior;
-            // The destination was fixed but not committed. Recheck the latest policy.
-            if ((!id.equals(expressionId) || imported(token)) && !duplicatesAllowed(token)) return false;
-            return put(token, journal);
+            if (Boolean.TRUE.equals(prior)) return true;
+            // A previously chosen secondary key is final, even on explicit retry.
+            if (!id.equals(expressionId)) return prior == null && duplicatesAllowed(token) && put(token, journal);
+            if (prior == null && !imported(token)) return put(token, journal);
+            // The original expression now belongs to a different note or an imported word.
+            // Hold it first. Only an explicit retry of that held record may choose another key.
+            if (!retryConflict) return false;
+        } else if (id.equals(expressionId) && !imported(token) && existing(token) == null && put(token, journal)) {
+            return true;
         }
-        if (id.equals(expressionId) && !imported(token) && existing(token) == null && put(token, journal)) return true;
         if (!duplicatesAllowed(token)) return false;
         if (id.equals(expressionId)) {
             id = hash((expressionId + ":" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
             note.put("id", id);
             frozen = null;
+            pendingEtag = null; // put() must journal the replacement body before sending it.
         }
         return existing(token) == null && put(token, journal);
     }
