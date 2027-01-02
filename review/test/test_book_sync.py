@@ -1,0 +1,182 @@
+"""Desktop identity and immutable import tests with a local, in-memory Book Sync."""
+import copy
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import desktop
+from book_sync import PREFIX, check_additions, digest, load_snapshot, publish
+from importer.pack import encode, pack
+
+
+class Store:
+    def __init__(self):
+        self.files = {}
+        self.receipts = {}
+
+    def get(self, key):
+        return self.files.get(key)
+
+    def put(self, key, data):
+        self.files[key] = data
+        self.receipts[key] = 'sha256:' + digest(data)
+
+    def listing(self, prefix):
+        return {k: v for k, v in self.receipts.items() if k.startswith(prefix)}
+
+    def snapshot(self):
+        return load_snapshot(self.get(PREFIX+'manifest'), lambda h: self.get(PREFIX+'data/'+h))
+
+
+class IncrementalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.published = self.root / 'published'
+        self.server = Store()
+        self.source = dict(v=1, decks=[dict(id='d', name='Test', options=dict(rollover=4),
+                                          studyDay='2027-01-02', newToday=2, reviewToday=5)],
+                           cards=[dict(id='1', noteId='1', deckId='d', modelId='test', word='初',
+                                       history=[dict(time=1770000000000, rating=3)], state=2,
+                                       interval=2, due=1770172800000, suspended=False, position=0,
+                                       reps=1, lapses=0, fields={'Expression':'初'}, css='')])
+        self.media = {'one.bin': b'first'}
+        self.weights = json.loads(subprocess.check_output([
+            'node', '--input-type=module', '-e',
+            'import {FSRS7_DEFAULT_WEIGHTS as w} from "ts-fsrs/models/fsrs-7";'
+            'console.log(JSON.stringify([...w]))'
+        ], cwd=Path(__file__).resolve().parents[1]))
+        self.weights[0] *= 1.01
+
+    def build(self, out, baseline=None, fitted=True):
+        def put(name, value):
+            (self.root / name).write_bytes(encode(value))
+        for name, data in self.media.items():
+            (self.root / name).write_bytes(data)
+        put('media.json', {n: dict(sha256=digest(data)) for n, data in self.media.items()})
+        put('references.json', list(self.media))
+        put('optimized.json', {n: dict(original=digest(data),sha256=digest(data),converted=False,
+                                      mime='application/octet-stream') for n,data in self.media.items()})
+        put('snapshot.anki2', {'synthetic': True})
+        put('collection.json', self.source)
+        put('report.json', dict(missing=0, emptyKeys=0, sha256={n: digest((self.root / n).read_bytes())
+            for n in ['collection.json','snapshot.anki2','media.json']}))
+        put('weights.json', {'d': self.weights} if fitted else {})
+        pack(self.root, self.root, self.root, out, baseline)
+
+    def add(self):
+        self.source['decks'][0].update(studyDay='2027-01-03', newToday=0, reviewToday=0)
+        self.source['cards'].append(dict(self.source['cards'][0], id='2', noteId='2', word='次'))
+        self.media['extra.bin'] = b'second'
+        self.weights[0] *= 1.1
+
+    def test_new_day_and_refit_keep_original_schedule_and_media(self):
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        old = self.server.snapshot()
+        self.add()
+        out = self.root / 'next'
+        self.build(out, self.published)
+        publish(self.server, out, True, extend=True)
+        self.assertEqual(self.server.snapshot(), old)
+        publish(self.server, out, False, extend=True)
+        latest = self.server.snapshot()
+        self.assertEqual(latest['cards'][0], old['cards'][0])
+        self.assertEqual(latest['cards'][1]['memory'], old['cards'][0]['memory'])
+        self.assertEqual(latest['decks'][0]['options'], old['decks'][0]['options'])
+        self.assertEqual(latest['decks'][0]['reviewToday'], 0)
+        self.assertEqual(latest['media']['one.bin'], old['media']['one.bin'])
+        self.assertEqual(len(latest['cards']), 2)
+
+    def test_in_place_pack_pins_default_model(self):
+        self.build(self.published, fitted=False)
+        publish(self.server, self.published, False)
+        self.add()
+        self.build(self.published)
+        publish(self.server, self.published, False, extend=True)
+        self.assertNotIn('weights', self.server.snapshot()['decks'][0]['options'])
+
+    def test_changes_to_preexisting_data_are_rejected(self):
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        old = self.server.snapshot()
+        for change in (
+            lambda d: d['cards'][0].update(due=12),
+            lambda d: d['cards'][0].update(word='別'),
+            lambda d: d['cards'][0].update(suspended=True),
+            lambda d: d['media'].update({'one.bin': ['image/png', []]}),
+            lambda d: d['decks'][0].update(studyDay='2027-01-01'),
+            lambda d: d['decks'][0].update(studyDay='2027-01-03', newToday=1, reviewToday=0),
+            lambda d: d['decks'][0].update(newToday=0),
+            lambda d: d['decks'][0]['options'].update(retention=.95),
+            lambda d: d.update(defaultDeck='other')
+        ):
+            latest = copy.deepcopy(old)
+            latest['cards'].append(dict(latest['cards'][0], id='2'))
+            change(latest)
+            with self.assertRaises(ValueError):
+                check_additions(old, latest)
+
+
+class OfflineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cache = Path(temp.name) / 'Study' / 'account'
+        self.token = Path(temp.name) / 'credential'
+        self.token.write_text('test-only-credential')
+        self.client = Store()
+        self.client.token = self.token.read_text()
+        self.client.account = 'a'*64
+        mock = patch.object(desktop, 'Client', return_value=self.client)
+        self.connect = mock.start()
+        self.addCleanup(mock.stop)
+        self.open()
+        self.connect.reset_mock()
+
+    def open(self):
+        return desktop.DesktopSession(self.token, self.cache)
+
+    def test_cached_start_does_not_require_network_and_checks_before_writing(self):
+        self.assertEqual(self.cache.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(self.client.token, self.cache.read_text())
+        self.connect.side_effect = OSError('offline')
+        session = self.open()
+        self.assertEqual(desktop.rpc(session, {'op':'identity'}), self.client.account)
+        self.connect.assert_not_called()
+        write = dict(op='put', account=self.client.account, key=PREFIX+'duplicates', value='true')
+        with self.assertRaises(OSError):
+            desktop.rpc(session, write)
+        self.assertFalse(self.client.files)
+        self.connect.side_effect = None
+        self.assertTrue(desktop.rpc(session, write))
+        self.assertEqual(self.client.get(PREFIX+'duplicates'), b'true')
+
+    def test_different_token_and_forged_identity_cannot_reuse_cache(self):
+        self.connect.side_effect = OSError('offline')
+        self.token.write_text('a-different-credential')
+        with self.assertRaises(OSError):
+            self.open()
+        self.token.write_text(self.client.token)
+        self.cache.write_text('b'*64 + ' ' + self.cache.read_text().split()[1])
+        with self.assertRaises(OSError):
+            self.open()
+
+    def test_stale_tab_and_switched_account_cannot_upload(self):
+        session = self.open()
+        write = dict(op='put', key=PREFIX+'duplicates', value='true')
+        with self.assertRaises(ValueError):
+            desktop.rpc(session, dict(write, account='b'*64))
+        self.connect.assert_not_called()
+        self.client.account = 'c'*64
+        with self.assertRaises(ValueError):
+            desktop.rpc(session, dict(write, account=session.account))
+        self.assertFalse(self.client.files)
+
+
+if __name__=='__main__':
+    unittest.main()

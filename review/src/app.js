@@ -1,0 +1,331 @@
+import {connect,request} from './store.js'
+import {day,reconstruct,queue,nextReview,event,undoable} from './engine.js'
+import {el,cardView} from './cards.js'
+const $=id=>document.getElementById(id)
+const main=$('main'),bar=$('buttons'),notice=$('notice'),sync=$('sync')
+let api,view,session,model,deckId,showing,flipped=false,locked=false,browsing=false,mode='home',syncing,dirty=false
+let revision=0,saving,undoId,query='',fontLoaded=false
+let mediaStatus=''
+function mediaMessage(message){
+ mediaStatus=message
+ const status=$('offline')
+ if(status)status.textContent=message
+}
+function mediaLabel(){
+ const label=el('p','status',mediaStatus)
+ label.id='offline'
+ label.setAttribute('role','status')
+ return label
+}
+const labels=['Again','Hard','Good','Easy']
+const button=(label,click,cls='')=>{
+ const b=el('button',cls,label)
+ b.onclick=click
+ return b
+}
+const announce=text=>{notice.textContent=text;notice.hidden=!text}
+function screen(name,title,previous){
+ mode=name
+ main.replaceChildren()
+ bar.replaceChildren()
+ main.scrollTop=0
+ $('title').textContent=title
+ const back=$('back')
+ back.hidden=!previous
+ back.onclick=previous||null
+ $('decks').hidden=!!previous
+ $('settings').hidden=name==='settings'
+ $('undo').hidden=!undoId||name==='settings'
+ view?.stop()
+}
+function update(data){
+ session=data
+ model=reconstruct(data.doc,data.notes,data.events)
+ if(!undoable(model,undoId)){undoId=null;$('undo').hidden=true}
+ if(!fontLoaded&&data.doc.media['_NotoSerifJP.otf']){
+    fontLoaded=true
+    api.media({},'_NotoSerifJP.otf').then(b=>b.arrayBuffer())
+      .then(buffer=>new FontFace('Deck Mincho',buffer).load()).then(f=>document.fonts.add(f)).catch(()=>{fontLoaded=false})
+ }
+}
+const counts=q=>{
+ const box=el('div','counts')
+ for(const [name,val] of [['new',q.fresh],['learning',q.learning],['review',q.review]])box.append(el('span',val?name:'zero',String(val)))
+ return box
+}
+function home(){
+ if(!model)return
+ deckId=null;showing=null;browsing=false
+ screen('home','Decks',globalThis.SeiunCards?()=>request('close'):null)
+ const table=el('section','decklist')
+ const header=el('div','row labels')
+ header.append(el('span','','Deck'))
+ const types=el('div','counts')
+ for(const [label,cls] of [['New','new'],['Learn','learning'],['Due','review']])types.append(el('span',cls,label))
+ header.append(types)
+ table.append(header)
+ let due=0
+ for(const deck of model.decks){
+    const q=queue(model,deck)
+    const row=button('',()=>overview(deck.id),'row deck')
+    const name=el('div','deckname',deck.name)
+    name.append(el('small','',q.all.length.toLocaleString()+' cards'))
+    row.append(name,counts(q))
+    due+=q.fresh+q.review+q.learning
+    table.append(row)
+ }
+ main.append(table)
+ const total=model.cards.size.toLocaleString()+' cards'
+ main.append(el('p','status',total+' · '+due.toLocaleString()+' scheduled today'),mediaLabel())
+ if(!model.cards.size)main.append(el('p','status','Tap + on a dictionary entry to add your first card.'))
+ if(model.conflicts.length)main.append(el('p','status','Two devices graded the same card. Only the first answer counted.'))
+ bar.append(button('Browse',()=>browse(),'secondary'),button('Study now',()=>overview(model.decks.find(d=>queue(model,d).next.length)?.id||model.decks[0].id,true),'primary'))
+}
+function overview(id,start=false){
+ deckId=id;showing=null;browsing=false
+ const d=model.decks.find(d=>d.id===id)
+ if(!d)return home()
+ const q=queue(model,d)
+ if(start&&q.next.length)return study(q.next[0])
+ screen('overview',d.name,home)
+ const block=el('section','overview')
+ block.append(el('h2','',d.name))
+ for(const [label,value,color] of [['New',q.fresh,'new'],['Learning',q.learning,'learning'],['To review',q.review,'review']]){
+    const row=el('div','line')
+    row.append(el('span','',label),el('strong',color,String(value)))
+    block.append(row)
+ }
+ block.append(el('p','muted','FSRS-7 · '+Math.round(100*(d.options.retention??.9))+'% desired retention'))
+ if(!q.next.length){
+    block.append(el('h3','','Caught up for now'))
+    if(q.later[0])block.append(el('p','muted','Next learning card at '+new Date(q.later[0].due).toLocaleString()))
+    if(q.limited)block.append(el('p','muted','Daily limit reached'))
+ }
+ main.append(block)
+ bar.append(button('Browse',()=>browse(),'secondary'),q.next.length?button('Study now',()=>study(q.next[0]),'primary'):button('Decks',home,'primary'))
+}
+function study(c,answer=false,inspect=false){
+ showing=c;flipped=answer;browsing=inspect
+ const d=model.decks.find(d=>d.id===c.deckId)
+ screen('review',d.name,inspect?browse:()=>overview(deckId))
+ if(!inspect){
+   const top=el('div','review-top')
+   top.append(counts(queue(model,d)),button('Bury',()=>change('bury'),'text'),button('Suspend',()=>change('suspend',{value:true}),'text'))
+   main.append(top)
+ }
+ const frame=el('section',answer?'side':'side question')
+ main.append(frame)
+ const prefs={...model.prefs,autoplay:!inspect&&model.prefs.autoplay&&d.autoplay!==false}
+ view.render(c,prefs,answer,frame).catch(()=>announce('The card could not load. Return to Decks and sync again.'))
+ if(inspect){
+   bar.append(button(c.suspended?'Unsuspend':'Suspend',()=>change('suspend',{value:!c.suspended}),'secondary'),button('Back to browse',browse,'primary'))
+ }else if(answer){
+   const choices=nextReview(c,d,Math.max(Date.now(),(c.lastReview||0)+1))
+   choices.forEach((v,i)=>{
+     const b=button('',()=>rate(i),'grade g'+i)
+     b.append(el('small','',v.label),el('span','',labels[i]))
+     bar.append(b)
+   })
+ }else{
+   frame.onclick=()=>{if(!window.getSelection()?.toString())study(c,true)}
+   bar.append(button('Show answer',()=>study(c,true),'primary'))
+ }
+}
+async function save(e){
+ if(locked)return false
+ locked=true
+ try{
+   saving=api.record(e)
+   await saving
+   revision++
+   if(e.type==='undo'||model.day!==day(Date.now()))update(await api.snapshot())
+   else model.apply(e)
+   undoId=e.type==='settings'?undoId:e.type==='undo'?null:e.id
+   announce('Saved on this device · Syncing…')
+   push()
+   return true
+ }catch{announce('Could not save. Keep this card open and free some storage.');return false}
+ finally{locked=false;saving=null}
+}
+let pushing
+function push(){
+ dirty=true
+ if(pushing)return
+ pushing=(async()=>{
+   try{
+     while(dirty){dirty=false;await api.flush()}
+     announce('')
+   }catch{announce('Saved offline · Tap Sync to retry')}
+   finally{pushing=null}
+ })()
+}
+async function rate(index){
+ if(mode!=='review'||!flipped||browsing||locked)return
+ const card=showing
+ // A card can stay flipped for minutes, or across the study-day boundary.
+ const at=Math.max(Date.now(),(card.lastReview||0)+1)
+ const deck=model.decks.find(d=>d.id===card.deckId)
+ const {due,interval}=nextReview(card,deck,at)[index].card
+ if(await save(event('rate',{card:card.id,rating:index+1,parent:card.head||null,due,interval},at))&&showing===card)overview(deckId,true)
+}
+async function change(type,data={}){
+ const card=showing
+ if(!card)return
+ if(await save(event(type,{card:card.id,...data})))browsing?browse():overview(deckId,true)
+}
+async function undo(){
+ const last=undoable(model,undoId)
+ if(!last)return
+ if(await save(event('undo',{target:last.id}))){
+    const c=model.cards.get(last.card)
+    if(mode==='review'&&!browsing){
+       deckId=c.deckId
+       if(model.accepted.some(e=>e.id===last.id))overview(deckId)
+       else study(c)
+    }else refreshScreen()
+ }
+}
+function browse(){
+ showing=null;browsing=true
+ screen('browse','Browse',deckId?()=>overview(deckId):home)
+ const search=el('input','search')
+ search.type='search'
+ search.placeholder='Search words, meanings or sentences'
+ search.value=query
+ const results=el('section','results')
+ const draw=()=>{
+   query=search.value
+   const q=query.toLowerCase().trim()
+   const matches=[...model.cards.values()].filter(c=>(!deckId||c.deckId===deckId)&&(!q||[c.word,c.reading,c.meaning,c.sentence,c.source].some(s=>s?.toLowerCase().includes(q))))
+   results.replaceChildren(el('p','muted',matches.length.toLocaleString()+' matches'))
+   let offset=0
+   function page(){
+     for(const c of matches.slice(offset,offset+75)){
+        const b=button('',()=>study(c,true,true),'line item')
+        b.append(el('span','',c.word),el('small','',c.suspended?'Suspended':!c.state?'New':new Date(c.due).toLocaleDateString()))
+        results.append(b)
+     }
+     offset+=75
+     if(offset<matches.length){
+       const more=button('Show more',()=>{more.remove();page()},'text')
+       results.append(more)
+     }
+   }
+   page()
+ }
+ search.oninput=draw
+ main.append(search,results)
+ draw()
+}
+function settings(){
+ showing=null
+ screen('settings','Study settings',home)
+ const section=el('section','panel')
+ section.append(el('h2','','Card front'))
+ for(const [k,title] of [['furigana','Show furigana'],['example','Show example sentence'],['original','Use original imported front'],['autoplay','Play recording on answer']]){
+   const row=el('label','line')
+   const input=el('input')
+   input.type='checkbox';input.checked=model.prefs[k]
+   input.disabled=model.prefs.original&&k==='example'
+   input.onchange=async()=>{
+      const value=input.checked
+      if(!await save(event('settings',{changes:{[k]:value}})))input.checked=!value
+      if(k==='original')settings()
+   }
+   row.append(el('span','',title),input)
+   section.append(row)
+ }
+ const duplicateRow=el('label','line')
+ const duplicate=el('input')
+ duplicate.type='checkbox'
+ duplicate.checked=session.duplicates
+ duplicate.onchange=async()=>{
+    const enabled=duplicate.checked
+    duplicate.disabled=true
+    try{
+       await api.setDuplicates(enabled)
+       session.duplicates=enabled
+       announce('Saved to Book Sync')
+    }catch{
+       duplicate.checked=session.duplicates
+       announce('Could not confirm the change. Sync and try again.')
+    }finally{duplicate.disabled=false}
+ }
+ duplicateRow.append(el('span','','Allow duplicate cards'),duplicate)
+ section.append(el('h2','mining','Adding cards'),duplicateRow,
+   el('p','muted','Applies to all connected apps. Each copy keeps its own media and schedule.'))
+ section.append(el('p','muted','Your original deck settings control new cards, review limits and retention.'))
+ section.append(el('h2','mining','Offline study'),mediaLabel(),
+   el('p','muted','Sync saves card text, pictures and audio on this device. Leave Study open until it says Ready offline. Reviews sync when you reconnect.'))
+ main.append(section)
+}
+function refreshScreen(){
+ if(mode==='home'||mode==='loading')home()
+ else if(mode==='overview')overview(deckId)
+ else if(mode==='browse')browse()
+ else if(mode==='review'&&showing){
+    const c=model.cards.get(showing.id)
+    if(!c||c.head!==showing.head||c.suspended!==showing.suspended||c.buriedUntil!==showing.buriedUntil){
+       if(browsing)browse()
+       else overview(deckId)
+       announce('That card changed on another device.')
+    }
+ }
+}
+async function refresh(){
+ if(syncing)return syncing
+ sync.disabled=true
+ sync.textContent='Syncing…'
+ syncing=(async()=>{
+    try{
+      if(!api){
+        api=await connect()
+        view=cardView(api)
+        const cached=await api.snapshot()
+        if(cached.doc.cards.length||cached.notes.length){
+           mediaMessage(cached.offline.missing.length?'Some media is missing · Sync to finish':'Ready offline')
+           update(cached);home()
+        }
+      }
+      let version=revision,data=await api.sync()
+      // A local grade may have committed after sync read its snapshot.
+      while(locked||version!==revision){
+        if(saving)await saving
+        version=revision
+        data=await api.snapshot()
+      }
+      update(data)
+      announce(data.pending?'Saved offline · Tap Sync to retry':'')
+      refreshScreen()
+      if(model.cards.size){
+        try{
+          if(data.offline.missing.length){
+             await api.offline((n,total)=>mediaMessage('Saving offline media · '+Math.floor(100*n/total)+'%'))
+          }
+          mediaMessage('Ready offline')
+        }catch{mediaMessage('Media incomplete · Check storage and tap Sync to retry')}
+      }else mediaMessage('')
+    }catch{
+      announce(model?'Offline · Reviews are saved on this device':'Can’t load cards. Check Book Sync and tap Sync to retry.')
+    }finally{sync.disabled=false;sync.textContent='Sync';syncing=null}
+ })()
+ return syncing
+}
+$('undo').onclick=undo
+$('settings').onclick=()=>{if(model)settings()}
+sync.onclick=refresh
+document.addEventListener('keydown',e=>{
+ if(e.repeat||e.target.matches('input,textarea')||mode!=='review'||browsing||locked)return
+ if([' ','Enter','1','2','3','4'].includes(e.key)){
+   e.preventDefault()
+   if(!flipped)study(showing,true)
+   else rate(Number(e.key)>0?Number(e.key)-1:2)
+ }
+})
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();else view?.pause()})
+window.addEventListener('online',refresh)
+window.addEventListener('focus',()=>{if(model&&mode!=='review')refresh()})
+setInterval(()=>{if(!document.hidden&&model&&!locked&&!syncing)refresh()},90000)
+screen('loading','Decks')
+main.append(el('p','status','Opening your decks…'))
+refresh()

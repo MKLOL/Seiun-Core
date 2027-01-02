@@ -1,0 +1,178 @@
+import {test} from 'node:test'
+import assert from 'node:assert/strict'
+import {webcrypto} from 'node:crypto'
+import 'fake-indexeddb/auto'
+import {blank,reconstruct,event,queue,noteCard,nextReview} from '../src/engine.js'
+import {connect} from '../src/store.js'
+import {createHash,randomUUID} from 'node:crypto'
+import {gzipSync} from 'node:zlib'
+const hash=b=>createHash('sha256').update(b).digest('hex')
+const epoch=Date.parse('2026-05-04T18:00:00Z')
+const fixture=()=>{
+ const doc=blank()
+ doc.cards=[{id:'a',word:'音',reading:'おと',deckId:'mined',state:0,due:0,position:1},
+            {id:'b',word:'日',deckId:'mined',state:0,due:0,position:2},
+            {id:'c',word:'手',deckId:'mined',state:0,due:0,position:0,suspended:true}]
+ return doc
+}
+test('replaying 2 devices and undo preserves one review and its absolute due date',()=>{
+ const doc=fixture()
+ const a=event('rate',{card:'a',rating:3,due:epoch+671000,interval:0.007},epoch)
+ const b=event('rate',{card:'a',rating:4},epoch+2)
+ const model=reconstruct(doc,[],[b,a],epoch+2)
+ assert.equal(model.cards.get('a').reps,1)
+ assert.equal(model.cards.get('a').due,a.due)
+ assert.deepEqual(model.conflicts,[b])
+ const reset=reconstruct(doc,[],[a,event('undo',{target:a.id},epoch+1)],epoch+2)
+ assert.equal(reset.cards.get('a').state,0)
+ assert.equal(reset.decks[0].newUsed,0)
+})
+test('filtered limits, suspension, bury and new cards',()=>{
+ const doc=fixture()
+ doc.decks[0].options.newLimit=1
+ const e=event('bury',{card:'a'},epoch)
+ const model=reconstruct(doc,[],[e],epoch)
+ assert.deepEqual(queue(model,model.decks[0],epoch).next.map(c=>c.id),['b'])
+ assert.equal(queue(model,model.decks[0],epoch+86400000).next[0].id,'a')
+ const next=reconstruct(doc,[],[event('rate',{card:'a',rating:3},epoch)],epoch)
+ assert.equal(queue(next,next.decks[0],epoch).fresh,0)
+ assert.equal(queue(next,next.decks[0],epoch).learning,1)
+})
+test('native note keeps all media, user deck and word separate from media markup',()=>{
+ const m={name:'voice.m4a',mime:'audio/mp4',data:'AAAA'}
+ const note={id:'c'.repeat(64),created:epoch,word:'近い',v:1,fields:{ExpressionFurigana:'近[ちか]い',Sentence:'近いよ。'},media:[m]}
+ const c=noteCard(note,blank())
+ assert.equal(c.reading,'近[ちか]い')
+ assert.equal(c.word,'近い')
+ assert.equal(c.sentence,'近いよ。')
+ assert.equal(c.media[0].name,m.name)
+ assert.ok(nextReview(c,blank().decks[0],epoch).length===4)
+})
+function server(){
+ const doc=fixture(), bytes=gzipSync(JSON.stringify(doc))
+ const files=new Map([['study/v1/manifest',Buffer.from(JSON.stringify({v:1,fsrs:7,cards:3,media:0,root:[hash(bytes)]}))],['study/v1/data/'+hash(bytes),bytes]])
+ let offline=false
+ function rpc(account){
+   return async(op,key,value)=>{
+     if(op==='identity')return account
+     if(offline)throw Error('offline')
+     if(op==='get')return files.get(key)?.toString('base64')??null
+     if(op==='put'){files.set(key,Buffer.from(value));return true}
+     if(op==='list')return [...files].filter(([k])=>k.startsWith(key)).map(([k,v])=>({key:k,etag:'sha256:'+hash(v)}))
+   }
+ }
+ return {files,rpc,disconnect:()=>offline=true,reconnect:()=>offline=false}
+}
+test('outbox survives offline exit and another device picks up exactly one review and settings',async()=>{
+ const s=server(),user=randomUUID()
+ let a=await connect(s.rpc(user))
+ await a.sync()
+ await a.record(event('rate',{rating:4,card:'a'},epoch))
+ await a.record(event('settings',{changes:{furigana:false,example:true}},epoch+5))
+ s.disconnect()
+ await assert.rejects(a.flush())
+ a.close()
+ const other=await connect(s.rpc(randomUUID()))
+ assert.equal((await other.snapshot()).pending,0)
+ a=await connect(s.rpc(user))
+ assert.equal((await a.snapshot()).pending,2)
+ s.reconnect()
+ await a.sync();await a.sync()
+ const b=await connect(s.rpc(randomUUID()))
+ const x=await b.sync()
+ assert.equal(x.events.length,2)
+ const result=reconstruct(x.doc,x.notes,x.events)
+ assert.equal(result.prefs.example,true)
+ assert.equal(result.prefs.furigana,false)
+ assert.equal(result.cards.get('a').reps,1)
+ assert.equal((await a.snapshot()).pending,0)
+})
+test('bad checksum cannot replace cached collection',async()=>{
+ const s=server(),api=await connect(s.rpc(randomUUID()))
+ await api.sync()
+ const hash2='0'.repeat(64)
+ s.files.set('study/v1/data/'+hash2,Buffer.from('damaged'))
+ s.files.set('study/v1/manifest',Buffer.from(JSON.stringify({v:1,fsrs:7,root:[hash2]})))
+ await assert.rejects(api.sync(),/verification failed/)
+ assert.equal((await api.snapshot()).doc.cards.length,3)
+})
+
+test('a stale undo cannot erase a later grade, even if sync delivered undo first',async()=>{
+ const {undoable}=await import('../src/engine.js')
+ const a=event('rate',{card:'a',rating:3},epoch)
+ const b=event('rate',{card:'a',rating:4,parent:a.id},epoch+601000)
+ const undo=event('undo',{target:a.id},epoch+701000)
+ const m=reconstruct(fixture(),[],[undo,b,a],epoch+801000)
+ assert.deepEqual(m.accepted,[a,b])
+ assert.equal(m.cards.get('a').reps,2)
+ assert.equal(undoable(m,a.id),undefined)
+ assert.equal(undoable(m,b.id),b)
+ const reset=reconstruct(fixture(),[],[a,b,undo,event('undo',{target:b.id},epoch+702000)],epoch+803000)
+ assert.equal(reset.cards.get('a').state,0)
+})
+
+test('duplicate preference persists separately from per-user display preferences',async()=>{
+ const s=server(),a=await connect(s.rpc(randomUUID())),b=await connect(s.rpc(randomUUID()))
+ assert.equal((await a.sync()).duplicates,false)
+ await a.setDuplicates(true)
+ assert.equal((await b.sync()).duplicates,true)
+ s.disconnect()
+ await assert.rejects(b.setDuplicates(false))
+ assert.equal((await b.snapshot()).duplicates,true)
+ s.reconnect()
+ await b.setDuplicates(false)
+ assert.equal((await a.sync()).duplicates,false)
+})
+
+test('incremental grades match cold replay including undo, lapse and queue totals',()=>{
+ const m=reconstruct(fixture(),[],[],epoch)
+ const events=[]
+ for(const [i,rating] of [1,3,3,4,1,1,3].entries()){
+   const e=event('rate',{card:'a',rating,parent:m.cards.get('a').head||null},epoch+i*601000)
+   m.apply(e);events.push(e)
+   const cold=reconstruct(fixture(),[],events,epoch)
+   assert.deepEqual([...m.cards],[...cold.cards])
+   assert.deepEqual(m.decks,cold.decks)
+   assert.deepEqual(m.accepted,cold.accepted)
+ }
+})
+
+test('user sync overlapping a grade flush sends just one event',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID())
+ let writes=0
+ const api=await connect(async(...args)=>{
+   if(args[0]==='put')writes++
+   return rpc(...args)
+ })
+ await api.sync()
+ await api.record(event('rate',{rating:3,card:'a'},epoch))
+ await Promise.all([api.flush(),api.sync(),api.flush()])
+ assert.equal(writes,1)
+ assert.equal((await api.snapshot()).pending,0)
+})
+
+test('interrupted media download resumes, including font files, without fetching cached assets',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID())
+ const img=Buffer.from('mock image'),font=Buffer.from('mock font')
+ const d=fixture()
+ d.offline=[hash(img)]
+ d.media={'_NotoSerifJP.otf':['font/otf',[[hash(font),0,font.length]]],'img':['image/jpeg',[[hash(img),0,img.length]]]}
+ const root=gzipSync(JSON.stringify(d))
+ for(const part of [root,img])s.files.set('study/v1/data/'+hash(part),part)
+ s.files.set('study/v1/manifest',Buffer.from(JSON.stringify({root:[hash(root)],v:1,fsrs:7,cards:3,media:2})))
+ const requests=[]
+ const api=await connect(async(...args)=>{
+    if(args[1]?.includes('/data/'))requests.push(args[1])
+    return rpc(...args)
+ })
+ assert.equal((await api.sync()).offline.missing.length,2)
+ await assert.rejects(api.offline(()=>{}),/verification/)
+ assert.deepEqual((await api.snapshot()).offline.missing,[hash(font)])
+ s.files.set('study/v1/data/'+hash(font),font)
+ await api.offline(()=>{})
+ assert.equal((await api.snapshot()).offline.missing.length,0)
+ assert.equal(requests.filter(s=>s.endsWith(hash(img))).length,1)
+ s.disconnect()
+ assert.equal(await (await api.media({},'img')).text(),'mock image')
+ assert.equal(await (await api.media({},'_NotoSerifJP.otf')).text(),'mock font')
+})

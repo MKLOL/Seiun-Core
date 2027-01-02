@@ -11,6 +11,7 @@ Code, package and class names still use the library's earlier name, Sui.
 
 | Folder | What it does |
 | --- | --- |
+| [`review/`](review/) | Shared offline flashcard reviewer, FSRS-7 scheduler, Book Sync client and Anki migration tools. |
 | `native/` | Dated streak goals and streak calculation in C++, with a C interface for Rust, Swift and JNI. |
 | `src/` | Rust rules for reading statistics, sync and merging, for subtitle files and the names of videos, and the JSON entry point both readers call. |
 | `swift-dictionary/` | The Swift side of dictionary lookup: which word a tap means, conjugations, names, and popup entries. |

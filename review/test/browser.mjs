@@ -1,0 +1,116 @@
+import {chromium} from 'playwright-core'
+import {readFileSync as read} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {gzipSync} from 'node:zlib'
+import assert from 'node:assert/strict'
+
+const path=process.argv[2]
+const browser=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio','--disable-background-networking']})
+try{
+const page=await browser.newPage({viewport:{width:390,height:844},locale:'en-US'})
+const errors=[]
+page.on('pageerror',e=>{errors.push(e.name);console.log('error',e.name)})
+await page.addInitScript(()=>{window.Audio=class{play(){throw new Error('disabled for test')}pause(){}removeAttribute(){} }})
+const doc={v:1,decks:[{id:'1',name:'Japanese',options:{newLimit:15,reviewLimit:100}}],cards:[{
+ id:'1',deckId:'1',word:'近い',reading:'近[ちか]い',sentence:' 駅[えき]が <b>近[ちか]い</b>。',meaning:'Near',back:'<div class="ig-word"><ruby>近<rt>ちか</rt></ruby>い</div><p>Near</p><img src="https://forbidden.invalid" onerror="window.bad=1"><script>window.bad=1</script>',position:1,due:0,state:0}],media:{},offline:[]}
+const files=new Map()
+const hash=data=>createHash('sha256').update(data).digest('hex')
+const root=gzipSync(JSON.stringify(doc))
+files.set('data/'+hash(root),root)
+files.set('manifest',Buffer.from(JSON.stringify({root:[hash(root)],cards:1,v:1,fsrs:7,media:0})))
+let blocked=0,online=true,chunkRequests=0
+await page.route('**/*',async route=>{
+ const req=route.request(),url=req.url()
+ if(url==='https://study.local/')return route.fulfill({contentType:'text/html',body:read('dist/study.html')})
+ if(url!=='https://study.local/rpc'){blocked++;return route.abort()}
+ const {op,key,value,account}=req.postDataJSON()
+ if(op!=='identity'){
+   assert.equal(account,'anon')
+   if(!online)return route.fulfill({status:503,body:''})
+   if(key.includes('/data/'))chunkRequests++
+ }
+ const name=key.replace(/^study\/v1\//,'')
+ let result
+ if(op==='identity')result='anon'
+ if(op==='get')result=(path&&name!=='duplicates'?read(path+'/'+name):files.get(name))?.toString('base64')??null
+ if(op==='list')result=[...files].filter(([k])=>k.startsWith(name)).map(([k,b])=>({key:'study/v1/'+k,etag:'sha256:'+hash(b)}))
+ if(op==='put'){files.set(name,Buffer.from(value));result=true}
+ return route.fulfill({contentType:'application/json',body:JSON.stringify(result)})
+})
+page.setDefaultTimeout(12000)
+await page.goto('https://study.local/')
+await page.locator('.deck').first().waitFor()
+const tap=name=>page.getByRole('button',{name,exact:true}).click()
+if(path){
+ await page.getByText('Ready offline',{exact:true}).waitFor({timeout:90000})
+ const count=await page.locator('.deck').count()
+ assert.ok(count>0&&chunkRequests>0)
+ const before=chunkRequests
+ await tap('Sync')
+ await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
+ assert.equal(chunkRequests,before)
+ online=false
+ await page.reload()
+ await page.getByText('Ready offline',{exact:true}).waitFor()
+ await page.getByText('Offline · Reviews are saved on this device').waitFor()
+ for(let i=0;i<count;i++){
+   if((await page.locator('.deck small').nth(i).textContent()).startsWith('0 '))continue
+   await page.locator('.deck').nth(i).click()
+   await tap('Browse')
+   await page.locator('.item').first().click()
+   await page.locator('.answer').waitFor()
+   assert.ok(await page.locator('.answer').evaluate(e=>e.innerText.trim().length>0))
+   if(await page.locator('img').count())await page.waitForFunction(()=>document.images[0]?.naturalWidth>0)
+   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
+   await tap('Back to browse');await tap('Back');await tap('Back')
+ }
+ console.log('Imported deck passed offline cold reload.',count,'decks,',before,'chunks, no downloads on repeat. No network and no grades.')
+}else{
+ await tap('Study now')
+ await page.locator('.word').waitFor()
+ assert.equal(await page.locator('rt').innerText(),'ちか')
+ assert.equal(await page.locator('.example').count(),0)
+ await tap('Settings')
+ await page.getByText('Show furigana').click()
+ await page.waitForTimeout(120)
+ await page.getByText('Show example sentence').click()
+ await page.waitForTimeout(120)
+ await page.getByText('Allow duplicate cards').click()
+ await page.getByText('Saved to Book Sync').waitFor()
+ assert.equal(files.get('duplicates').toString(),'true')
+ await tap('Back');await tap('Study now')
+ assert.equal(await page.locator('rt').count(),0)
+ assert.equal(await page.locator('.example').innerText(),'駅が近い。')
+ await tap('Show answer')
+ assert.equal(await page.locator('.grade').count(),4)
+ assert.equal(await page.locator('.answer rt').innerText(),'ちか')
+ assert.equal(await page.evaluate(()=>window.bad),undefined)
+ assert.equal(blocked,0)
+ const gradedAfter=await page.evaluate(()=>{const t=Date.now()+660000;Date.now=()=>t;return t})
+ await page.locator('.g3').click()
+ await page.getByText('Caught up for now').waitFor()
+ await page.waitForFunction(()=>document.getElementById('notice').hidden)
+ const rates=[...files.entries()].filter(([k])=>k.startsWith('events/')).map(([,v])=>JSON.parse(v)).filter(e=>e.type==='rate')
+ assert.equal(rates.length,1)
+ assert.equal(rates[0].time,gradedAfter)
+ await tap('Undo')
+ await tap('Study now')
+ online=false
+ await page.keyboard.press('Space')
+ await page.keyboard.press('4')
+ await page.getByText('Caught up for now').waitFor()
+ await page.reload()
+ await page.locator('.deck').first().waitFor()
+ assert.equal(await page.locator('.deck .counts').innerText().then(s=>s.replace(/\s/g,'')),'000')
+ const ratings=()=>[...files.entries()].filter(([k,v])=>k.startsWith('events/')&&JSON.parse(v).type==='rate')
+ assert.equal(ratings().length,1)
+ online=true
+ for(let i=0;i<2;i++){
+   await tap('Sync')
+   await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
+   assert.equal(ratings().length,2)
+ }
+ console.log('Browser passed. Ruby, toggles, grades, Undo, keyboard, persistence, injection protection.')
+}
+assert.deepEqual(errors,[])
+}finally{await browser.close()}

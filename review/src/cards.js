@@ -1,0 +1,197 @@
+import DOMPurify from 'dompurify'
+
+export const el=(tag,cls='',text='')=>{
+ const node=document.createElement(tag)
+ if(cls)node.className=cls
+ if(text)node.textContent=text
+ return node
+}
+function clean(input,small=false){
+ return DOMPurify.sanitize(String(input||''),{RETURN_DOM_FRAGMENT:true,
+  ALLOWED_TAGS:small?['ruby','rt','rp','b','strong','em','br','span','i']:
+  ['ruby','rt','rp','b','strong','i','span','em','br','hr','div','p','details','summary','ol','ul','li','small','sub','sup','img','table','thead','tbody','tr','th','td','blockquote','h1','h2','h3','h4','code','pre','del','u','mark','section','audio','source'],
+  ALLOWED_ATTR:small?[]:['class','lang','src','alt','title','open','colspan','rowspan'],ALLOW_DATA_ATTR:false})
+}
+const plain=node=>{
+ const copy=node.cloneNode(true)
+ copy.querySelectorAll('rt,rp').forEach(n=>n.remove())
+ return copy.textContent.trim()
+}
+const normalize=s=>s.replace(/\s+/g,'').normalize('NFC')
+function ruby(base,kana){
+ const elem=el('ruby','',base)
+ elem.append(el('rt','',kana))
+ return elem
+}
+// Anki's native field form is " 食[た]べる". Keep okurigana at the baseline.
+export function wordNode(card,show){
+ const term=el('div','word')
+ term.lang='ja'
+ const word=card.word
+ const field=clean(card.reading,true)
+ const reading=field.textContent.trim()
+ if(!show||!reading||reading===word||!/[一-龯々㐀-䶿]/.test(word))term.textContent=word
+ else if(field.querySelector('ruby')&&normalize(plain(field))===normalize(word))term.append(field)
+ else if(card.kind==='kanji'&&reading.includes('、')){
+   const options=ruby(word,reading)
+   options.classList.add('readings')
+   term.append(options)
+ }
+ else if(reading.includes('[')){
+   let offset=0
+   for(const m of reading.matchAll(/([^\s\[\]]+)\[([^\[\]]+)\]/gu)){
+      term.append(reading.slice(offset,m.index).trim(),ruby(m[1],m[2]))
+      offset=m.index+m[0].length
+   }
+   term.append(reading.slice(offset).trim())
+   if(normalize(plain(term))!==normalize(word))term.textContent=word
+ }else{
+   // Plain readings: leave shared kana at either end outside ruby.
+   let start=0,end=0
+   while(start<word.length&&word[start]===reading[start])start++
+   while(end<word.length-start&&word.at(-1-end)===reading.at(-1-end))end++
+   const base=word.slice(start,word.length-end),kana=reading.slice(start,reading.length-end)
+   if(!base||!kana||field.querySelector('ruby')||kana.length>Math.max(8,base.length*5))term.textContent=word
+   else term.append(word.slice(0,start),ruby(base,kana),word.slice(word.length-end))
+ }
+ if(word.length>8)term.classList.add('long')
+ return term
+}
+
+// Anki bracket ruby also occurs inside example fields with inline emphasis.
+// Change text nodes only, leaving ordinary brackets, existing ruby and sounds alone.
+function example(node){
+ const walker=document.createTreeWalker(node,NodeFilter.SHOW_TEXT)
+ const nodes=[]
+ while(walker.nextNode())nodes.push(walker.currentNode)
+ for(let index=nodes.length-1;index>=0;index--){
+   const text=nodes[index]
+   if(text.parentElement?.closest('ruby,rt,rp'))continue
+   // Anki's separator can land just outside an emphasis tag.
+   if(index&&/^[一-龯々㐀-䶿ヶ]+\[[ぁ-ゖァ-ヺー・]+\]/u.test(text.nodeValue))
+      nodes[index-1].nodeValue=nodes[index-1].nodeValue.replace(/ $/,'')
+   const parts=[],s=text.nodeValue
+   let last=0
+   for(const m of s.matchAll(/ ?([一-龯々㐀-䶿ヶ]+)\[([ぁ-ゖァ-ヺー・]+)\]/gu)){
+      parts.push(s.slice(last,m.index),ruby(m[1],m[2]))
+      last=m.index+m[0].length
+   }
+   if(last)text.replaceWith(...parts,s.slice(last))
+ }
+ return node
+}
+export function front(card,prefs){
+ const result=el('article','prompt')
+ result.append(wordNode(card,prefs.furigana))
+ if(prefs.example&&card.sentence){
+   const sentence=el('div','example')
+   sentence.lang='ja'
+   sentence.append(example(clean(card.sentence,true)))
+   if(!prefs.furigana)sentence.querySelectorAll('rt,rp').forEach(n=>n.remove())
+   result.append(sentence)
+ }
+ return result
+}
+export function cardView(api){
+ const urls=new Set()
+ let audio,generation=0
+ function stop(){
+    generation++
+    if(audio){audio.pause();audio.removeAttribute('src');audio=null}
+    globalThis.speechSynthesis?.cancel()
+    for(const url of urls)URL.revokeObjectURL(url)
+    urls.clear()
+ }
+ async function render(card,prefs,answer,target){
+   stop()
+   const gen=generation
+   const active=()=>gen===generation
+   if(!answer&&(!prefs.original||!card.front)){target.append(front(card,prefs));return}
+   const body=el('article','answer card')
+   body.lang='ja'
+   if(card.back)body.append(clean(answer?card.back:card.front))
+   else{
+     body.append(wordNode(card,true))
+     for(const [cls,text] of [['meaning',card.meaning],['example',card.sentence],['translation',card.translation]]){
+       if(!text)continue
+       const block=el('div',cls)
+       block.append(cls==='example'?example(clean(text)):clean(text))
+       body.append(block)
+     }
+     for(const m of card.media||[]){
+       if(m.mime.startsWith('image/')){
+         if([...body.querySelectorAll('img')].some(img=>img.getAttribute('src')===m.name))continue
+         const img=el('img')
+         img.setAttribute('src',m.name)
+         body.append(img)
+       }else if(m.mime.startsWith('audio/')&&!body.textContent.includes('[sound:'+m.name+']'))body.append('[sound:'+m.name+']')
+     }
+     if(card.source)body.append(el('p','source',card.source))
+   }
+   // No imported scripts or style sheets. Only the resolved local blob URL ever reaches a live image.
+   const images=[]
+   for(const img of body.querySelectorAll('img')){
+     const name=img.getAttribute('src')
+     img.removeAttribute('src')
+     if(name)images.push([img,name])
+     else img.remove()
+   }
+   for(const item of body.querySelectorAll('audio,source')){
+      if(item.hasAttribute('src'))item.replaceWith('[sound:'+item.getAttribute('src')+']')
+   }
+   const resolve=async name=>{
+      const blob=await api.media(card,name)
+      if(!active())return null
+      const link=URL.createObjectURL(blob)
+      urls.add(link)
+      return link
+   }
+   const audioButtons=[]
+   const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT)
+   const textNodes=[]
+   while(walker.nextNode())textNodes.push(walker.currentNode)
+   for(const node of textNodes){
+     const text=node.nodeValue,parts=[]
+     let last=0
+     for(const match of text.matchAll(/\[(?:sound:([^\]]+)|tts:([a-zA-Z_-]+):([^\]]+))\]/gi)){
+       const [,file,locale,reading]=match
+       const button=el('button','sound','▶')
+       const number=audioButtons.length+1
+       button.setAttribute('aria-label',file?'Play recording '+number:'Speak reading')
+       let src
+       const play=async()=>{
+         if(!active())return
+         if(audio)audio.pause()
+         globalThis.speechSynthesis?.cancel()
+         if(reading){
+            const speech=new SpeechSynthesisUtterance(reading)
+            speech.lang=locale.replace('_','-')
+            speechSynthesis.speak(speech)
+         }else{
+           src=src||await resolve(file)
+           if(!active()||!src)return
+           if(audio)audio.pause()
+           audio=new Audio(src)
+           await audio.play()
+         }
+       }
+       button.onclick=()=>play().catch(()=>{button.textContent='Retry'})
+       parts.push(text.slice(last,match.index),button)
+       last=match.index+match[0].length
+       audioButtons.push({play,file})
+     }
+     if(parts.length)node.replaceWith(...parts,text.slice(last))
+   }
+   if(!answer&&!prefs.furigana)body.querySelectorAll('rt,rp,.ig-reading').forEach(n=>n.remove())
+   target.append(body)
+   if(answer&&prefs.autoplay){
+      const first=audioButtons.find(a=>a.file)
+      if(first)first.play().catch(()=>{})
+   }
+   await Promise.all(images.map(async([img,name])=>{
+      try{const url=await resolve(name);if(url)img.src=url}
+      catch{if(active())img.replaceWith(el('span','muted','Image unavailable offline'))}
+   }))
+ }
+ return {render,stop,pause(){audio?.pause();globalThis.speechSynthesis?.cancel()}}
+}

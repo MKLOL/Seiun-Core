@@ -1,0 +1,1 @@
+{"name":"seiun-study","private":true,"type":"module","scripts":{"test":"node --test test/*.test.js","build":"node build.js"},"dependencies":{"dompurify":"3.5.3","esbuild":"0.28.2","fflate":"0.8.4","idb":"8.0.4","ts-fsrs":"6.0.1"},"devDependencies":{"@open-spaced-repetition/binding":"0.6.3","fake-indexeddb":"6.2.9","playwright-core":"1.66.1"}}

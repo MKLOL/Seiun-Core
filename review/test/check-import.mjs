@@ -1,0 +1,50 @@
+// Optional read-only check against a local pack. Never print study material.
+import {createHash} from 'node:crypto'
+import {readFileSync} from 'node:fs'
+import {gunzipSync} from 'node:zlib'
+import {build} from 'esbuild'
+import {chromium} from 'playwright-core'
+import assert from 'node:assert/strict'
+
+const path=process.argv[2]
+if(!path)throw Error('Pass the path to a private study pack')
+const manifest=JSON.parse(readFileSync(path+'/manifest'))
+const collection=JSON.parse(gunzipSync(Buffer.concat(manifest.root.map(hash=>{
+  if(!/^[a-f0-9]{64}$/.test(hash))throw Error('Invalid root')
+  const part=readFileSync(path+'/data/'+hash)
+  if(createHash('sha256').update(part).digest('hex')!==hash)throw Error('Corrupt data')
+  return part
+}))))
+const js=await build({entryPoints:['src/cards.js'],globalName:'ui',write:false,bundle:true})
+const browser=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio','--disable-background-networking']})
+try{
+ const page=await browser.newPage()
+ await page.route('**/*',r=>r.abort())
+ await page.addScriptTag({content:js.outputFiles[0].text})
+ let checked=0,empty=0,mismatch=0,misses=0,examples=0
+ for(let i=0;i<collection.cards.length;i+=100){
+    const cards=collection.cards.slice(i,i+100)
+    const result=await page.evaluate(async batch=>{
+       const view=ui.cardView({media:async(c,k)=>{throw Error('media disabled')}})
+       let empty=0,mismatch=0,misses=0,examples=0
+       for(const card of batch){
+         const shown=ui.front(card,{furigana:true})
+         const plain=ui.front(card,{furigana:false,example:true})
+         if(plain.querySelector('rt')||plain.querySelector('.word').textContent!==card.word)mismatch++
+         if(plain.querySelector('.example'))examples++
+         if(card.reading&&card.word.match(/[一-龯々㐀-䶿]/)&&!shown.querySelector('rt'))misses++
+         shown.querySelectorAll('rt,rp').forEach(n=>n.remove())
+         if(shown.textContent.replace(/\s/g,'')!==card.word.replace(/\s/g,''))mismatch++
+         const answer=document.createElement('div')
+         await view.render(card,{furigana:true,autoplay:false},true,answer)
+         if(!answer.textContent.trim())empty++
+       }
+       return {empty,mismatch,misses,examples}
+    },cards)
+    checked+=cards.length
+    empty+=result.empty;mismatch+=result.mismatch;misses+=result.misses;examples+=result.examples
+ }
+ console.log({checked,empty,mismatch,misses,examples})
+ assert.equal(checked,manifest.cards)
+ assert.equal(mismatch+empty,0)
+}finally{await browser.close()}

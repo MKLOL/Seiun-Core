@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+anki="${ANKI_APP:-/Applications/Anki.app}/Contents"
+export PYTHONPATH="$anki/Resources/app_packages"
+exec "$anki/Frameworks/Python.framework/Versions/3.13/bin/python3" -B "$@"
