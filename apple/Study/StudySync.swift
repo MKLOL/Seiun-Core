@@ -6,7 +6,7 @@ import CryptoKit
 /// Native Book Sync protocol for the shared reviewer and for mining. The caller
 /// supplies a scoped transport and an opaque account hash. Credentials stay native.
 nonisolated enum StudySync {
-    enum Failure: Error { case disallowed, tooLarge }
+    enum Failure: Error { case disallowed, tooLarge, duplicate }
     static let notes = "study/v1/notes/"
     static let events = "study/v1/events/"
     static let duplicates = "study/v1/duplicates"
@@ -102,8 +102,8 @@ nonisolated enum StudySync {
     }
 }
 
-nonisolated struct StudyNote: Codable, Sendable {
-    struct Attachment: Codable, Sendable {
+nonisolated struct StudyNote: Codable, Equatable, Sendable {
+    struct Attachment: Codable, Equatable, Sendable {
         let name: String
         let mime: String
         let data: Data // JSONEncoder produces standard base64 without a data: prefix.
@@ -127,19 +127,16 @@ nonisolated struct StudyNote: Codable, Sendable {
         do {
             _ = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
         } catch let error as HttpSyncError where error.statusCode == 412 || error.statusCode == 409 {
-            // A second device won this race, or the first confirmation was lost.
-            guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20),
-                  let object = try JSONSerialization.jsonObject(with: stored.body) as? [String:Any],
-                  object["id"] as? String == id, object["word"] as? String == word else { throw error }
-            // A second device may have mined the canonical note since our last list.
-            // A retry of our own write keeps its identity.
-            if allowDuplicates, id == canonical, object["created"] as? Int64 != created {
-                let fresh = StudySync.identifier(UUID().uuidString)
-                let copy = StudyNote(v: v, id: fresh, created: created, deck: deck, model: model,
-                                     source: source, word: word, reading: reading, meaning: meaning,
-                                     sentence: sentence, fields: fields, media: media)
-                try await copy.save(using: client, allowDuplicates: true)
-            }
+            // Only an identical note, including every attachment, confirms a lost reply.
+            guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20) else { throw error }
+            if (try? JSONDecoder().decode(StudyNote.self, from: stored.body)) == self { return }
+            // Another device claimed this expression. A fresh key is allowed only
+            // once, for a collision on the canonical key with duplicates enabled.
+            guard allowDuplicates, id == canonical else { throw StudySync.Failure.duplicate }
+            let copy = StudyNote(v: v, id: StudySync.identifier(UUID().uuidString), created: created,
+                                 deck: deck, model: model, source: source, word: word, reading: reading,
+                                 meaning: meaning, sentence: sentence, fields: fields, media: media)
+            try await copy.save(using: client, allowDuplicates: true)
         }
     }
 }
