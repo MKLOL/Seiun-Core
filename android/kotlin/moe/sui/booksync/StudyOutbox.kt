@@ -7,6 +7,8 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -21,7 +23,6 @@ internal data class StudyPending(val queued: Int = 0, val conflicts: Int = 0, va
  * All calls run on an IO dispatcher. One instance per app co-ordinates tap and worker delivery.
  */
 internal class StudyOutbox(private val root: File, private val mining: BookSyncMining) {
-    private val lock = Mutex()
     private val flushLock = Mutex()
     val changes = MutableStateFlow(0L)
 
@@ -46,7 +47,22 @@ internal class StudyOutbox(private val root: File, private val mining: BookSyncM
     }
 
     /** Returns true for a verified server save, false for a durably queued card. */
-    suspend fun add(client: HttpSyncKvTransport, note: StudyRecord): Boolean = lock.withLock {
+    suspend fun add(
+        client: HttpSyncKvTransport, note: StudyRecord, tryNow: Boolean = true,
+    ): Boolean {
+        // Never wait behind an unavailable server or a worker before committing this tap.
+        val send = tryNow && flushLock.tryLock()
+        try {
+            val file = persist(requireNotNull(client.cacheIdentity), note)
+            if (!send) return false
+            return withTimeoutOrNull(2_500L) { deliver(client, file, note, immediate = true) } ?: false
+        } finally {
+            if (send) flushLock.unlock()
+            changes.update { it + 1 }
+        }
+    }
+
+    private fun persist(account: String, note: StudyRecord): File {
         require(note.id == studyNoteId(note.word) && note.v == 1 && note.destination == null)
         fun attached(field: String, mime: String) = note.media.any {
             it.mime == mime && it.data.isNotBlank() && it.name in note.fields[field].orEmpty()
@@ -55,35 +71,29 @@ internal class StudyOutbox(private val root: File, private val mining: BookSyncM
         if (note.source == "video") require(attached("SentenceAudio", "audio/mp4"))
         val bytes = Json.encodeToString(note).toByteArray()
         require(bytes.size <= STUDY_NOTE_BYTES)
-        val folder = directory(requireNotNull(client.cacheIdentity))
+        val folder = directory(account)
         Files.createDirectories(folder.toPath())
         val key = note.created.toString() + "-" + UUID.randomUUID() + "-" + CoreStudyNote.hash(bytes)
         val temp = folder.resolve("$key.tmp")
-        val pending = try {
+        return try {
             temp.outputStream().use { it.write(bytes); it.fd.sync() }
             temp.moveTo(folder.resolve("$key.pending"))
         } finally {
             temp.delete()
-        }
-        try {
-            deliver(client, pending, note, immediate = true)
-        } finally {
-            changes.value++
         }
     }
 
     /** Let new taps interleave with a long backlog. Only one worker or manual retry drains at a time. */
     suspend fun flush(client: HttpSyncKvTransport, retryConflicts: Boolean = false): Boolean = flushLock.withLock {
         val account = requireNotNull(client.cacheIdentity)
-        val files = lock.withLock { entries(account) }.filter { retryConflicts || it.extension == "pending" }
+        val files = entries(account).filter { retryConflicts || it.extension == "pending" }
         try {
             for (file in files.sortedBy { it.name }) {
-                val done = lock.withLock { restoreAndDeliver(client, file) }
-                if (!done) return@withLock false
+                if (!restoreAndDeliver(client, file)) return@withLock false
             }
             true
         } finally {
-            if (files.isNotEmpty()) changes.value++
+            if (files.isNotEmpty()) changes.update { it + 1 }
         }
     }
 
