@@ -126,6 +126,7 @@ final class StudyOutboxTests: XCTestCase {
         XCTAssertEqual(delivered.word, "海")
         XCTAssertNotEqual(delivered.id, first.id)
         let conflict = try XCTUnwrap(after.duplicates.first)
+        XCTAssertEqual(conflict.sentence, second.sentence)
         do {
             try await queue.discardConflict(conflict, account: "b")
             XCTFail("Cannot discard another account’s card")

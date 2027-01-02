@@ -177,6 +177,7 @@ actor StudyOutbox {
     nonisolated struct Conflict: Equatable, Identifiable, Sendable {
         let id: String
         let word: String
+        let sentence: String
     }
 
     nonisolated struct Status: Equatable, Sendable {
@@ -226,7 +227,10 @@ actor StudyOutbox {
         for file in files(account) {
             switch file.pathExtension {
             case "pending": result.pending += 1
-            case "conflict": result.duplicates.append(Conflict(id: file.lastPathComponent, word: (try? read(file).word) ?? ""))
+            case "conflict":
+                let note = try? read(file)
+                result.duplicates.append(Conflict(id: file.lastPathComponent, word: note?.word ?? "",
+                                                  sentence: String((note?.sentence ?? "").prefix(160))))
             default: result.failedWords.append((try? read(file).word) ?? "")
             }
         }

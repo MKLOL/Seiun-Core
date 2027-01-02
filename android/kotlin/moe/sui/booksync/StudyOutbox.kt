@@ -15,7 +15,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import moe.sui.anki.StudyNote as CoreStudyNote
 
-internal data class StudyConflict(val id: String, val word: String)
+internal data class StudyConflict(val id: String, val word: String, val sentence: String = "")
 
 internal data class StudyPending(
     val queued: Int = 0, val conflicts: Int = 0, val failed: Int = 0,
@@ -56,7 +56,10 @@ internal class StudyOutbox(
         fun shown(type: String) = files.asSequence().filter { includeWords && it.extension == type }
             .sortedBy { it.name }.take(3)
         val held = shown("conflict").mapNotNull { file ->
-            runCatching { StudyConflict(file.name, read(file).word) }.getOrNull()
+            runCatching {
+                val note = read(file)
+                StudyConflict(file.name, note.word, note.sentence.take(160))
+            }.getOrNull()
         }.toList()
         val failed = shown("failed").mapNotNull { runCatching { read(it).word }.getOrNull() }.toList()
         return StudyPending(queued, conflicts, files.size - queued - conflicts, held, failed)
