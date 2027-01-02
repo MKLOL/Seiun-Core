@@ -38,12 +38,15 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run check:bundle
       - run: npm test
+      - run: node --test test/interactions.mjs test/preview.mjs
+      - run: node test/browser.mjs
+      - run: node test/playback.mjs
       - run: python3 -m unittest discover -s test
 
   native:
     name: Apple builds and Java parity
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:

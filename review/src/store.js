@@ -44,19 +44,30 @@ async function finishAll(tasks){
  if(failure)throw failure.reason
  return results.map(r=>r.value)
 }
-async function each(entries,fn,workers=4){
- const iterator=entries.values()
- // Keep the delivery lock until all in-flight writes settle, even when one fails.
- let failure
- await Promise.all(Array.from({length:workers},async()=>{
-   try{for(const e of iterator){if(failure)return;await fn(e)}}
-   catch(error){failure??=error||Error('Sync interrupted')}
- }))
+async function each(entries,fn,workers=4,checkConnection){
+ let next=0,failure
+ async function worker(){
+    try{while(next<entries.length)await fn(entries[next++])}
+    catch(error){failure??=error||Error('Sync interrupted')}
+ }
+ // Wait for all writes before returning. If every worker hit a bad record,
+ // probe a small unrelated key before continuing past that cluster. A full
+ // outage still costs at most one batch and a single probe.
+ while(next<entries.length){
+    await Promise.all(Array.from({length:workers},worker))
+    if(next===entries.length||!checkConnection)break
+    try{await checkConnection()}catch{break}
+ }
  if(failure)throw failure
 }
 export async function connect(transport=request){
  const account=await transport('identity')
- const rpc=(op,key,value)=>transport(op,key,value,account)
+ let responses=0
+ const rpc=async(op,key,value)=>{
+   const result=await transport(op,key,value,account)
+   responses++
+   return result
+ }
  if(!account||typeof account!=='string')throw Error('Book Sync is not set up')
  const db=await openDB('seiun-cards-'+account,1,{upgrade(db){
    for(const name of ['meta','data','events','outbox','notes','attachments','etags'])db.createObjectStore(name)
@@ -66,6 +77,7 @@ export async function connect(transport=request){
    const body=await rpc('get',prefix+key)
    return body==null?null:bytes(body)
  }
+ const checkConnection=()=>get('duplicates')
  async function chunk(hash){
    if(!/^[0-9a-f]{64}$/.test(hash))throw Error('Invalid file reference')
    const local=await db.get('data',hash)
@@ -142,11 +154,16 @@ export async function connect(transport=request){
          record.media=attachments.map(({name,mime})=>({name,mime}))
        }else if(!Number.isSafeInteger(record.time))throw Error('Invalid review')
        const tx=db.transaction([type,'attachments','etags'],'readwrite')
+       // A rejected upload may have an occupied remote key. Never replace
+       // the grade the user gave locally, even after restarting offline.
+       const records=tx.objectStore(type)
+       const existing=type==='events'&&await records.get(id)
+       if(existing&&JSON.stringify(existing)!==JSON.stringify(record))throw Error('Conflicting review')
        if(attachments)await tx.objectStore('attachments').put(attachments,id)
-       await tx.objectStore(type).put(record,id)
+       if(!existing)await records.put(record,id)
        await tx.objectStore('etags').put(etag,key)
        await tx.done
-    })
+    },4,checkConnection)
     // Move the cursor only after all changed entries were verified and persisted.
     const timestamps=keys.map(r=>Date.parse(r.lastModified)).filter(Number.isFinite)
     if(timestamps.length===keys.length){
@@ -181,7 +198,7 @@ export async function connect(transport=request){
       await tx.objectStore('etags').put(etag,key)
       await tx.objectStore('outbox').delete(e.id)
       await tx.done
-    })
+    },4,checkConnection)
  }
  async function media(card,name){
     if(card.id?.startsWith('m-')){
@@ -254,16 +271,37 @@ export async function connect(transport=request){
    }
    await tx.done
  }
+ const pendingCount=()=>db.count('outbox')
  async function snapshot(){
     await readCollection()
-    const newOrder=await db.get('meta','newOrder')
-    return {offline:await offlineFiles(),duplicates:(await db.get('meta','duplicates'))===true,doc:newOrder?{...(doc||blank()),newOrder}:(doc||blank()),notes:await db.getAll('notes'),events:await db.getAll('events'),pending:await db.count('outbox')}
+    const tx=db.transaction(['meta','notes','events','outbox'])
+    const meta=tx.objectStore('meta')
+    const [newOrder,duplicates,lastSync,notes,events,pending,offline]=await Promise.all([
+       meta.get('newOrder'),meta.get('duplicates'),meta.get('lastSync'),
+       tx.objectStore('notes').getAll(),tx.objectStore('events').getAll(),
+       tx.objectStore('outbox').count(),offlineFiles()
+    ])
+    return {offline,duplicates:duplicates===true,lastSync:lastSync??0,
+       doc:newOrder?{...(doc||blank()),newOrder}:(doc||blank()),notes,events,pending}
  }
- return {record,flush,snapshot,media,setDuplicates,close:()=>db.close(),async sync(){
-    await flush()
-    await syncRoot()
-    await finishAll([pull('notes'),pull('events'),syncDuplicates(),syncOrder()])
-    return snapshot()
+ return {record,flush,snapshot,pendingCount,media,setDuplicates,close:()=>db.close(),async sync(){
+    const before=responses
+    try{
+       // Upload first to avoid re-downloading our own grades. A write failure
+       // must not prevent us from receiving changes from another device.
+       const [upload]=await Promise.allSettled([flush()])
+       await syncRoot()
+       await finishAll([pull('notes'),pull('events'),syncDuplicates(),syncOrder()])
+       if(upload.status==='rejected')throw upload.reason
+       // Another grade may have been recorded while the downloads ran.
+       const tx=db.transaction(['meta','outbox'],'readwrite')
+       if(!await tx.objectStore('outbox').count())await tx.objectStore('meta').put(Date.now(),'lastSync')
+       await tx.done
+       return await snapshot()
+    }catch(error){
+       if(responses===before)throw error
+       throw Object.assign(Error(error?.message||'Sync incomplete',{cause:error}),{partial:true})
+    }
  },async offline(onProgress){
     const {total,missing}=await offlineFiles()
     let n=total-missing.length,failed

@@ -11,7 +11,7 @@ const noon=Date.UTC(2027,0,15,12),day=86400000
 const browser=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio','--disable-background-networking']})
 after(()=>browser.close())
 
-async function review(t,count=2){
+async function review(t,count=2,{decks=[{id:'d',name:'Japanese',options:{}}],put}={}){
  const page=await browser.newPage({viewport:{width:390,height:844},locale:'en-US',timezoneId:'UTC',serviceWorkers:'block'})
  const errors=[],failedReads=[]
  page.setDefaultTimeout(5000)
@@ -20,8 +20,8 @@ async function review(t,count=2){
    await page.close()
    assert.deepEqual(errors,[])
  })
- const cards=['月','火'].slice(0,count).map((word,i)=>({id:String(i+1),word,deckId:'d',position:i,due:0,state:0}))
- const root=gzipSync(JSON.stringify({v:1,cards,decks:[{id:'d',name:'Japanese',options:{}}],media:{},offline:[]}))
+ const cards=Array.from({length:count},(_,i)=>({id:String(i+1),word:['月','火'][i]??'カード'+i,deckId:'d',position:i,due:0,state:0}))
+ const root=gzipSync(JSON.stringify({v:1,cards,decks,media:{},offline:[]}))
  const files=new Map([['data/'+hash(root),root],['manifest',Buffer.from(JSON.stringify({root:[hash(root)],cards:count,v:1,fsrs:7,media:0}))]])
  await page.route('**/*',async route=>{
    const req=route.request()
@@ -38,7 +38,10 @@ async function review(t,count=2){
      result=files.get(name)?.toString('base64')??null
    }
    if(op==='list')result=[...files].filter(([k])=>k.startsWith(name)).map(([k,b])=>({key:'study/v1/'+k,etag:'sha256:'+hash(b)}))
-   if(op==='put'){files.set(name,Buffer.from(value));result=true}
+   if(op==='put'){
+     if(put&&!await put(name))return route.fulfill({status:503,body:''})
+     files.set(name,Buffer.from(value));result=true
+   }
    return route.fulfill({contentType:'application/json',body:JSON.stringify(result)})
  })
  await page.addInitScript(time=>{
@@ -143,6 +146,8 @@ test('a failed note download still invalidates an open answer graded elsewhere',
  await sync()
  assert.deepEqual(failedReads,[note])
  await page.locator('.overview').waitFor()
+ await page.getByText('That card changed on another device.').waitFor()
+ await page.getByText(/Sync incomplete/).waitFor()
  await press('4')
  assert.deepEqual(await events(),[remote])
  await tap('Study now')
@@ -169,4 +174,193 @@ test('undoing the winning grade promotes its competitor without reopening the ca
  assert.deepEqual(rows.filter(e=>e.type==='undo').map(e=>e.target),[local.id])
  await tap('Browse')
  assert.equal(await page.locator('.item small').innerText(),new Date(rival.due).toLocaleDateString('en-US',{timeZone:'UTC'}))
+})
+
+test('Settings returns to the exact answer unless another device graded it',async t=>{
+ const {page,tap,press,events,files,sync}=await review(t)
+ await press('Space')
+ await tap('Settings')
+ await page.getByLabel('Use original imported front').check()
+ await page.getByLabel('Show example sentence').waitFor()
+ await page.waitForFunction(()=>document.querySelector('[data-preference=example]').disabled)
+ await press('Escape')
+ assert.equal(await page.locator('.answer .word').innerText(),'月')
+ assert.equal(await page.locator('.grade').count(),4)
+ await tap('Settings')
+ const remote={v:1,id:randomUUID(),type:'rate',card:'1',parent:null,rating:4,time:noon-60000,interval:3,due:noon+3*day}
+ files.set('events/'+remote.id,Buffer.from(JSON.stringify(remote)))
+ await sync()
+ await tap('Back')
+ await page.getByText('That card changed on another device.').waitFor()
+ await press('4')
+ assert.deepEqual((await events()).filter(e=>e.type==='rate'),[remote])
+ await tap('Study now')
+ await page.locator('.question .word').waitFor()
+ assert.equal(await page.locator('.question .word').innerText(),'火')
+})
+
+test('Browse keeps search, expanded results and scroll after inspecting and suspending a card',async t=>{
+ const {page,tap,press}=await review(t,125)
+ await tap('Back')
+ await tap('Browse')
+ const search=page.getByRole('searchbox')
+ await search.fill('ｶｰﾄﾞ')
+ await tap('Show more')
+ const row=page.locator('.item').filter({hasText:'カード102'})
+ await row.scrollIntoViewIfNeeded()
+ const top=await page.locator('main').evaluate(m=>m.scrollTop)
+ assert.ok(top>0)
+ await row.click()
+ await tap('Settings')
+ await tap('Back')
+ await tap('Back to browse')
+ assert.equal(await search.inputValue(),'ｶｰﾄﾞ')
+ assert.equal(await page.locator('.item').count(),123)
+ assert.equal(await page.locator('main').evaluate(m=>m.scrollTop),top)
+ await row.click()
+ await tap('Suspend')
+ await row.locator('small').getByText('Suspended').waitFor()
+ await tap('Suspended')
+ assert.equal(await page.locator('.item').count(),1)
+ await row.click()
+ await tap('Unsuspend')
+ await page.getByText('0 matches').waitFor()
+ await tap('Suspended')
+ await page.getByText('123 matches').waitFor()
+ await press('Escape')
+ await page.locator('.overview').waitFor()
+})
+
+test('a slow successful upload never pushes the next word around or hides a later save error',async t=>{
+ let release
+ const gate=new Promise(resolve=>{release=resolve})
+ const {page,question,press,events,files}=await review(t,2,{put:()=>gate})
+ const wordBox=()=>page.locator('.question .word').boundingBox()
+ const first=await wordBox()
+ await press('Space')
+ await press('4')
+ await question('火')
+ assert.equal((await wordBox()).y,first.y)
+ assert.equal(await page.locator('#notice').isVisible(),false)
+ await page.evaluate(()=>{
+   const add=IDBObjectStore.prototype.add
+   IDBObjectStore.prototype.add=function(...args){
+     const req=add.apply(this,args)
+     if(this.name==='outbox')this.transaction.abort()
+     return req
+   }
+ })
+ await press('Space')
+ await press('4')
+ const failure=page.getByText(/Could not save/)
+ await failure.waitFor()
+ release(true)
+ await page.waitForFunction(()=>new Promise(resolve=>{
+   const req=window.testDB.transaction('outbox').objectStore('outbox').count()
+   req.onsuccess=()=>resolve(!req.result)
+ }))
+ assert.equal((await events()).length,1)
+ assert.equal([...files.keys()].filter(k=>k.startsWith('events/')).length,1)
+ assert.ok(await failure.isVisible())
+ assert.equal(await page.locator('.answer .word').innerText(),'火')
+})
+
+test('offline counter and last completed sync survive restart and clear only after confirmation',async t=>{
+ let reject=true
+ const {page,press,question,tap,sync,files}=await review(t,2,{put:()=>!reject})
+ await press('Space');await press('4')
+ await question('火')
+ await page.getByText('Saved offline · 1 pending · Tap Sync to retry').waitFor()
+ await press('Space');await press('4')
+ await page.getByText(/2 pending/).waitFor()
+ await page.reload()
+ await page.waitForFunction(()=>!document.getElementById('sync').disabled)
+ await page.getByText(/2 pending/).waitFor()
+ assert.match(await page.locator('.last-sync').innerText(),/12:00/)
+ assert.equal(await page.locator('.studied strong').innerText(),'2')
+ assert.equal(await page.getByText('Study now',{exact:true}).count(),0)
+ reject=false
+ await page.evaluate(()=>{const now=Date.now()+120000;Date.now=()=>now})
+ await sync()
+ assert.equal(await page.locator('#notice').isVisible(),false)
+ assert.match(await page.locator('.last-sync').innerText(),/12:02/)
+ assert.equal([...files.keys()].filter(k=>k.startsWith('events/')).length,2)
+ await tap('Browse')
+ await page.getByText('2 matches').waitFor()
+})
+
+test('parent totals count each answer once and respect the parent limit',async t=>{
+ const decks=[{id:'d',name:'Japanese::Kanji',options:{}},{id:'parent',name:'Japanese',options:{newLimit:1}}]
+ const {page,tap,press}=await review(t,2,{decks})
+ await press('Space')
+ await press('4')
+ await page.getByText('Daily limit reached').waitFor()
+ await tap('Decks')
+ assert.equal(await page.locator('.studied strong').innerText(),'1')
+ assert.equal(await page.getByText('Study now',{exact:true}).count(),0)
+ await tap('Undo')
+ await page.getByText('1 ready to study').waitFor()
+ assert.equal(await page.locator('.studied strong').innerText(),'0')
+ for(const [width,height] of [[320,540],[844,390],[1024,768]]){
+    await page.setViewportSize({width,height})
+    assert.ok(await page.evaluate(()=>[document.documentElement,document.querySelector('main'),...document.querySelectorAll('.row')].every(e=>e.scrollWidth<=e.clientWidth+1)))
+ }
+})
+
+test('reopening settings during a duplicate change keeps one in-flight choice',async t=>{
+ let complete
+ const pending=new Promise(resolve=>{complete=resolve})
+ const {page,tap}=await review(t,1,{put:()=>pending})
+ await tap('Settings')
+ const duplicates=page.getByLabel('Allow duplicate cards')
+ await duplicates.check()
+ await tap('Back')
+ await tap('Settings')
+ assert.equal(await duplicates.isDisabled(),true)
+ assert.equal(await duplicates.isChecked(),true)
+ complete(true)
+ await page.waitForFunction(()=>!document.querySelector('#duplicates').disabled)
+ assert.equal(await duplicates.isChecked(),true)
+ await tap('Back')
+ assert.equal(await page.locator('#feedback').isVisible(),false)
+})
+
+test('Back waits for a slow preference save before restoring the prompt',async t=>{
+ const {page,tap}=await review(t)
+ await tap('Settings')
+ await page.evaluate(()=>{
+   const store=window.testDB.transaction('outbox','readwrite').objectStore('outbox')
+   let hold=true
+   const next=()=>{if(hold)store.count().onsuccess=next}
+   window.releaseSettings=()=>{hold=false}
+   next()
+ })
+ await page.getByLabel('Show furigana').uncheck()
+ await tap('Back')
+ assert.ok(await page.getByLabel('Show furigana').isVisible())
+ await page.evaluate(()=>window.releaseSettings())
+ await page.locator('.question').waitFor()
+ await tap('Settings')
+ assert.equal(await page.getByLabel('Show furigana').isChecked(),false)
+})
+
+test('a partial sync still caches media for the next offline session',async t=>{
+ const {page,tap,files,sync}=await review(t)
+ await tap('Back')
+ await tap('Back')
+ const image=Buffer.from('synthetic media')
+ const root=gzipSync(JSON.stringify({v:1,decks:[{id:'d',name:'Japanese',options:{}}],
+   cards:[{id:'1',word:'月',deckId:'d',position:1,due:0,state:0}],
+   media:{pic:['image/png',[[hash(image),0,image.length]]]},offline:[hash(image)]}))
+ files.set('notes/'+'a'.repeat(64),Buffer.from('{}'))
+ files.set('manifest',Buffer.from(JSON.stringify({root:[hash(root)],cards:1,v:1,fsrs:7,media:1})))
+ files.set('data/'+hash(root),root)
+ files.set('data/'+hash(image),image)
+ await sync()
+ await page.getByText(/Sync incomplete/).waitFor()
+ await page.getByText('Ready offline',{exact:true}).waitFor()
+ assert.equal(await page.evaluate(key=>new Promise(resolve=>{
+    const req=window.testDB.transaction('data').objectStore('data').getKey(key)
+    req.onsuccess=()=>resolve(req.result)
+ }),hash(image)),hash(image))
 })

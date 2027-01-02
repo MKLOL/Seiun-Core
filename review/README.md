@@ -25,6 +25,10 @@ The browser suite uses a muted Chrome with intercepted HTTP and no external acco
 
 ## Reviewing
 
+Decks shows what is ready now and how many answers you have given today, including repeated learning steps. Parent totals already include their children. Last sync is the most recent completed data sync on this device. Ready offline refers separately to local media. If sending a review fails, the pending count stays visible until Book Sync confirms delivery. A rejected item stays on the device while other items continue syncing.
+
+Open Settings during a review and go back to the same side of the card. If another device has already graded it, Seiun returns to the deck instead. Browse remembers your search and position when you inspect a result. Use Suspended to find and restore hidden cards. Android system Back and Escape unwind the active screen before leaving Study.
+
 Select a deck to set how new cards mix with reviews or to unbury cards before rollover. Imported decks carry their own order, daily limits, learning steps and sibling rules. For imports made before order was recorded, a multi-deck collection starts with new cards after reviews in the mining deck and mixed elsewhere. Change this on the deck screen. The underlined counter identifies the current queue.
 
 Space or Enter reveals the answer, then selects Good. Once the answer is visible, 1 through 4 grade Again, Hard, Good or Easy. Use R or F5 to replay, minus to bury, @ to suspend and U or Cmd/Ctrl-Z to undo. Keyboard shortcuts respect focused controls. A less-than sign on a learning interval means the card can appear sooner when the queue runs out.

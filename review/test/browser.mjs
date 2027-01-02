@@ -85,7 +85,8 @@ if(path){
  await page.getByText('Allow duplicate cards').click()
  await page.getByText('Saved to Book Sync').waitFor()
  assert.equal(files.get('duplicates').toString(),'true')
- await tap('Back');await tap('Study now')
+ await tap('Back')
+ await page.locator('.question .word').waitFor()
  assert.equal(await page.locator('rt').count(),0)
  assert.equal(await page.locator('.example').innerText(),'駅が近い。')
  await tap('Show answer')
@@ -96,7 +97,14 @@ if(path){
  const gradedAfter=await page.evaluate(()=>{const t=Date.now()+660000;Date.now=()=>t;return t})
  await page.locator('.g3').click()
  await page.getByText('Caught up for now').waitFor()
- await page.waitForFunction(()=>document.getElementById('notice').hidden)
+ const ratings=()=>[...files.entries()].filter(([k,v])=>k.startsWith('events/')&&JSON.parse(v).type==='rate')
+ // The page does not flash a notice on successful uploads. Wait for the
+ // actual server receipt instead of racing the asynchronous write.
+ async function waitForRatings(count){
+   for(let i=0;i<200&&ratings().length<count;i++)await page.waitForTimeout(20)
+   assert.equal(ratings().length,count)
+ }
+ await waitForRatings(1)
  const rates=[...files.entries()].filter(([k])=>k.startsWith('events/')).map(([,v])=>JSON.parse(v)).filter(e=>e.type==='rate')
  assert.equal(rates.length,1)
  assert.equal(rates[0].time,gradedAfter)
@@ -109,7 +117,6 @@ if(path){
  await page.reload()
  await page.locator('.deck').first().waitFor()
  assert.equal(await page.locator('.deck .counts').innerText().then(s=>s.replace(/\s/g,'')),'000')
- const ratings=()=>[...files.entries()].filter(([k,v])=>k.startsWith('events/')&&JSON.parse(v).type==='rate')
  assert.equal(ratings().length,1)
  online=true
  for(let i=0;i<2;i++){
@@ -146,12 +153,12 @@ if(path){
  await tap('Study now');await tap('Show answer')
  await page.locator('.g0').focus()
  await page.keyboard.press('Enter')
- await page.waitForFunction(()=>document.querySelector('.question')&&document.getElementById('notice').hidden)
- assert.equal(ratings().length,3)
+ await page.locator('.question').waitFor()
+ await waitForRatings(3)
  assert.equal(JSON.parse(ratings().at(-1)[1]).rating,1)
  await tap('Show answer');await page.keyboard.press('4')
  await page.getByText('Daily limit reached').waitFor()
- await page.waitForFunction(()=>document.getElementById('notice').hidden)
+ await waitForRatings(4)
  online=false
  await page.evaluate(()=>{const next=Date.now()+86400000;Date.now=()=>next;window.dispatchEvent(new Event('focus'))})
  await page.getByRole('button',{name:'Study now',exact:true}).waitFor()
