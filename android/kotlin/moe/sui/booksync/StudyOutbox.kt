@@ -15,7 +15,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import moe.sui.anki.StudyNote as CoreStudyNote
 
-internal data class StudyPending(val queued: Int = 0, val conflicts: Int = 0, val failed: Int = 0)
+internal data class StudyPending(
+    val queued: Int = 0, val conflicts: Int = 0, val failed: Int = 0,
+    val conflictWords: List<String> = emptyList(), val failedWords: List<String> = emptyList(),
+)
 
 /**
  * One complete note per file in application-private, non-backed-up storage. Neither a token nor
@@ -38,11 +41,18 @@ internal class StudyOutbox(
     private fun entries(account: String) = directory(account).listFiles().orEmpty()
         .filter { it.extension == "pending" || it.extension == "conflict" || it.extension == "failed" }
 
-    fun status(account: String): StudyPending {
+    fun status(account: String): StudyPending = status(account, includeWords = false)
+
+    fun status(account: String, includeWords: Boolean): StudyPending {
         val files = entries(account)
         val queued = files.count { it.extension == "pending" }
         val conflicts = files.count { it.extension == "conflict" }
-        return StudyPending(queued, conflicts, files.size - queued - conflicts)
+        // Loading the full journal also decodes media. Only inspect the few held
+        // entries shown on screen, never the whole backlog during recovery.
+        fun words(type: String) = if (!includeWords) emptyList() else
+            files.asSequence().filter { it.extension == type }.sortedBy { it.name }.take(3)
+                .mapNotNull { runCatching { read(it).word }.getOrNull() }.toList()
+        return StudyPending(queued, conflicts, files.size - queued - conflicts, words("conflict"), words("failed"))
     }
 
     private fun File.moveTo(target: File): File {
@@ -98,25 +108,34 @@ internal class StudyOutbox(
     /** Let new taps interleave with a long backlog. Only one worker or manual retry drains at a time. */
     suspend fun flush(client: HttpSyncKvTransport, retryConflicts: Boolean = false): Boolean = flushLock.withLock {
         val account = requireNotNull(client.cacheIdentity)
-        val files = entries(account).filter { retryConflicts || it.extension == "pending" }
-        try {
-            for (file in files.sortedBy { it.name }) {
-                if (!restoreAndDeliver(client, file)) return@withLock false
+        var files = entries(account).filter { retryConflicts || it.extension == "pending" }
+        while (files.isNotEmpty()) {
+            try {
+                for (file in files.sortedBy { it.name }) {
+                    if (!restoreAndDeliver(client, file)) return@withLock false
+                }
+            } finally {
+                changes.update { it + 1 }
             }
-            true
-        } finally {
-            if (files.isNotEmpty()) changes.update { it + 1 }
+            // An add is durable even while this worker owns the lock. Drain new
+            // arrivals before releasing it. Never reattempt a held card here.
+            files = entries(account).filter { it.extension == "pending" }
         }
+        true
     }
 
     private fun File.holdForRetry() = moveTo(resolveSibling("$nameWithoutExtension.failed"))
 
+    private fun read(file: File): StudyRecord {
+        require(file.length() in 1L..STUDY_NOTE_BYTES.toLong())
+        val bytes = file.readBytes()
+        require(CoreStudyNote.hash(bytes) == file.name.substringBefore('.').substringAfterLast('-'))
+        return Json.decodeFromString<StudyRecord>(bytes.decodeToString())
+    }
+
     private suspend fun restoreAndDeliver(client: HttpSyncKvTransport, file: File): Boolean {
         val note = try {
-            require(file.length() in 1L..STUDY_NOTE_BYTES.toLong())
-            val bytes = file.readBytes()
-            require(CoreStudyNote.hash(bytes) == file.name.substringBefore('.').substringAfterLast('-'))
-            Json.decodeFromString<StudyRecord>(bytes.decodeToString())
+            read(file)
         } catch (_: Exception) {
             // Keep an unreadable item for recovery; healthy items behind it can still upload.
             file.holdForRetry()
