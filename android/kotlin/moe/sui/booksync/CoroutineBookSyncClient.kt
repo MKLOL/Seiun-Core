@@ -606,9 +606,9 @@ open class CoroutineBookSyncClient(
 
     private suspend fun getWithLimit(key: String, maxBytes: Int?): HttpSyncKvFetched? = attempts {
         val connection = connectGet(makeRequest("get") { put("key", key) })
-        try {
+        connection.readResponse {
             val code = connection.responseCode
-            if (code == 404) return@attempts null
+            if (code == 404) return@readResponse null
             if (code !in 200..299) {
                 val raw = (connection.errorStream ?: connection.inputStream)
                     ?.use { BookSyncHttp.readLimited(it, MAX_RESPONSE_BYTES).toString(Charsets.UTF_8) }
@@ -636,12 +636,6 @@ open class CoroutineBookSyncClient(
                 lastModified = connection.getHeaderField("Last-Modified") ?: "",
                 etag = connection.getHeaderField("ETag") ?: "",
             )
-        } catch (e: HttpSyncException) {
-            throw e
-        } catch (e: Exception) {
-            throw requestFailure(e)
-        } finally {
-            connection.disconnect()
         }
     }.also { requireCurrentAccount() }
 
@@ -728,7 +722,7 @@ open class CoroutineBookSyncClient(
             put("cursor", cursor)
             put("limit", limit)
         })
-        try {
+        connection.readResponse {
             val (code, raw) = readBody(connection)
             if (code !in 200..299) throw httpFailure(connection, code, raw)
             val page = json.decodeFromString(HttpSyncKvList.serializer(), raw)
@@ -745,12 +739,6 @@ open class CoroutineBookSyncClient(
                 throw HttpSyncException("Invalid Book Sync listing cursor.")
             }
             page
-        } catch (e: HttpSyncException) {
-            throw e
-        } catch (e: Exception) {
-            throw requestFailure(e)
-        } finally {
-            connection.disconnect()
         }
     }.also { requireCurrentAccount() }
 
@@ -874,6 +862,35 @@ open class CoroutineBookSyncClient(
         val body = stream?.use { BookSyncHttp.readLimited(it, MAX_RESPONSE_BYTES).toString(Charsets.UTF_8) }.orEmpty()
         return code to body
     }
+
+    /**
+     * Some URL connections serialize disconnect() behind a blocked body read. Keep the read and
+     * cleanup off the waiting continuation so an offline deadline can return the queued result.
+     * Only in-memory GETs use this path. A late response cannot write a file or publish a value.
+     */
+    private suspend fun <T> HttpURLConnection.readResponse(block: () -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation {
+                Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext, Runnable { disconnect() })
+            }
+            Dispatchers.IO.dispatch(continuation.context, Runnable {
+                if (!continuation.isActive) return@Runnable
+                val result = runCatching {
+                    try {
+                        block()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: HttpSyncException) {
+                        throw e
+                    } catch (e: Exception) {
+                        throw requestFailure(e)
+                    } finally {
+                        disconnect()
+                    }
+                }
+                if (continuation.isActive) continuation.resumeWith(result)
+            })
+        }
 
     private suspend fun <T> HttpURLConnection.runCancellable(block: () -> T): T =
         suspendCancellableCoroutine { continuation ->
