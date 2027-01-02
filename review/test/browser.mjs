@@ -66,6 +66,7 @@ if(path){
  }
  console.log('Imported deck passed offline cold reload.',count,'decks,',before,'chunks, no downloads on repeat. No network and no grades.')
 }else{
+ assert.equal(await page.locator('.deck small').innerText(),'1 card')
  await tap('Study now')
  await page.locator('.word').waitFor()
  assert.equal(await page.locator('rt').innerText(),'ちか')

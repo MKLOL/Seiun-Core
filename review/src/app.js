@@ -53,6 +53,7 @@ const counts=q=>{
  for(const [name,val] of [['new',q.fresh],['learning',q.learning],['review',q.review]])box.append(el('span',val?name:'zero',String(val)))
  return box
 }
+const cardCount=n=>n.toLocaleString()+(n===1?' card':' cards')
 function home(){
  if(!model)return
  deckId=null;showing=null;browsing=false
@@ -69,13 +70,13 @@ function home(){
     const q=queue(model,deck)
     const row=button('',()=>overview(deck.id),'row deck')
     const name=el('div','deckname',deck.name)
-    name.append(el('small','',q.all.length.toLocaleString()+' cards'))
+    name.append(el('small','',cardCount(q.all.length)))
     row.append(name,counts(q))
     due+=q.fresh+q.review+q.learning
     table.append(row)
  }
  main.append(table)
- const total=model.cards.size.toLocaleString()+' cards'
+ const total=cardCount(model.cards.size)
  main.append(el('p','status',total+' · '+due.toLocaleString()+' scheduled today'),mediaLabel())
  if(!model.cards.size)main.append(el('p','status','Tap + on a dictionary entry to add your first card.'))
  if(model.conflicts.length)main.append(el('p','status','Two devices graded the same card. Only the first answer counted.'))
@@ -197,7 +198,7 @@ function browse(){
    query=search.value
    const q=query.toLowerCase().trim()
    const matches=[...model.cards.values()].filter(c=>(!deckId||c.deckId===deckId)&&(!q||[c.word,c.reading,c.meaning,c.sentence,c.source].some(s=>s?.toLowerCase().includes(q))))
-   results.replaceChildren(el('p','muted',matches.length.toLocaleString()+' matches'))
+   results.replaceChildren(el('p','muted',matches.length.toLocaleString()+(matches.length===1?' match':' matches')))
    let offset=0
    function page(){
      for(const c of matches.slice(offset,offset+75)){
