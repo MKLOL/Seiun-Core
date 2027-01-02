@@ -97,8 +97,15 @@ ADDITIVE_OPTIONS = {
     'learnAheadSecs', 'reviewOrder', 'newSortOrder', 'newGatherPriority', 'skipQuestionOnReplay',
 }
 
+def active_queue(card):
+    if card['state'] not in (1,3):return card['state']
+    if card.get('ankiQueue') in (1,3):return card['ankiQueue']
+    # A negative queue hides whether the learning step was due in seconds or days.
+    if 'ankiDue' not in card:raise ValueError('Cannot recover the original learning queue')
+    return 1 if card['ankiDue']>10000000 else 3
+
 def check_additions(previous,latest):
-    from datetime import date
+    from datetime import date, datetime, time
     decks={d['id']:d for d in latest['decks']}
     if len(decks)!=len(latest['decks']) or latest['defaultDeck']!=previous['defaultDeck']:
         raise ValueError('Deck identity changed')
@@ -118,7 +125,20 @@ def check_additions(previous,latest):
     if len(latest['cards'])!=len(index) or len(previous['cards'])>=len(index):raise ValueError('No additional cards')
     # Every user's edit, rating, suspension and ID must survive an incremental transfer.
     for card in previous['cards']:
-        if index.get(card['id'])!=card:raise ValueError('Existing cards changed. Reconcile before extending.')
+        current=index.get(card['id'])
+        deck=decks[card['deckId']]
+        expected=card
+        if (card.get('ankiQueue') in (-2,-3) and card.get('buried')
+                and date.fromisoformat(card['buried'])<date.fromisoformat(deck['studyDay'])):
+            expected=dict(expected,buried=None,ankiQueue=active_queue(card))
+        # Older snapshots stored only the local rollover timestamp. Backfill its
+        # calendar day once, without allowing either date or timestamp to move.
+        if current and 'dueDay' in current and 'dueDay' not in card and active_queue(card) in (2,3):
+            day=datetime.fromtimestamp(card['due']/1000).date()
+            cutoff=datetime.combine(day,time(deck['options']['rollover']))
+            if int(cutoff.timestamp()*1000)==card['due']:
+                expected=dict(expected,dueDay=day.isoformat())
+        if current!=expected:raise ValueError('Existing cards changed. Reconcile before extending.')
     for field in ('media','css'):
         if any(latest[field].get(k)!=value for k,value in previous[field].items()):
             raise ValueError('Existing media or styles changed. Repack with the original --baseline.')

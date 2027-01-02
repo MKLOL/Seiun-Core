@@ -1,5 +1,5 @@
 import {connect,request} from './store.js'
-import {day,reconstruct,queue,nextReview,event,undoable} from './engine.js'
+import {day,reconstruct,queue,nextReview,gradeEvent,event,undoable} from './engine.js'
 import {el,cardView} from './cards.js'
 const $=id=>document.getElementById(id)
 const main=$('main'),bar=$('buttons'),notice=$('notice'),sync=$('sync')
@@ -28,6 +28,7 @@ const button=(label,click,cls='')=>{
 const announce=text=>{notice.textContent=text;notice.hidden=!text}
 function screen(name,title,previous){
  mode=name
+ if(name!=='review')footerTap=null
  refreshBrowse=null
  main.replaceChildren()
  bar.replaceChildren()
@@ -92,7 +93,7 @@ function home(){
  const total=cardCount(model.cards.size)
  main.append(el('p','status',total+' · '+due.toLocaleString()+' scheduled today'),mediaLabel())
  if(!model.cards.size)main.append(el('p','status','Tap + on a dictionary entry to add your first card.'))
- if(model.conflicts.length)main.append(el('p','status','Two devices graded the same card. Only the first answer counted.'))
+ if(model.conflicts.length)main.append(el('p','status','Two devices graded the same card. Study kept the longer review history, or the first answer for a tie.'))
  bar.append(button('Browse',()=>browse(),'secondary'),button('Study now',()=>overview(model.decks.find(d=>queue(model,d).next.length)?.id||model.decks[0].id,true),'primary'))
 }
 function overview(id,start=false){
@@ -117,7 +118,7 @@ function overview(id,start=false){
  select.onchange=async()=>{
     select.disabled=true
     const newMix=select.selectedIndex
-    if(!await save(event('settings',{changes:{deckId:id,newMix}})))select.selectedIndex=d.options.newMix??0
+    if(!await save(model.action('settings',{changes:{deckId:id,newMix}})))select.selectedIndex=d.options.newMix??0
     select.disabled=false
     if(mode==='overview'&&deckId===id)overview(id)
  }
@@ -127,7 +128,7 @@ function overview(id,start=false){
     block.append(button('Unbury ('+q.buried+')',async()=>{
        const at=Date.now()
        const hidden=q.all.filter(c=>!c.suspended&&c.buriedUntil>=day(at,d.options.rollover))
-       if(hidden.length&&await save(hidden.map(c=>event('bury',{card:c.id,value:false},at)))&&mode==='overview'&&deckId===id)overview(id)
+       if(hidden.length&&await save(hidden.map(c=>model.action('bury',{card:c.id,value:false},at)))&&mode==='overview'&&deckId===id)overview(id)
     },'text'))
  }
  if(!q.next.length){
@@ -136,7 +137,20 @@ function overview(id,start=false){
     if(q.limited)block.append(el('p','muted','Daily limit reached'))
  }
  main.append(block)
- bar.append(button('Browse',()=>browse(),'secondary'),q.next.length?button('Study now',()=>study(q.next[0]),'primary'):button('Decks',home,'primary'))
+ bar.append(button('Browse',()=>browse(),'secondary'),q.next.length?button('Study now',()=>overview(id,true),'primary'):button('Decks',home,'primary'))
+}
+// A second tap at the same spot can land on the control that just replaced
+// Show answer (or a grade). Don't delay the first tap or keyboard shortcuts.
+let footerTap
+function reviewTap(run){
+ return e=>{
+    if(e.detail>0){
+       const {clientX:x,clientY:y,timeStamp:t}=e
+       if(footerTap&&footerTap.answer!==flipped&&t-footerTap.t<240&&Math.hypot(x-footerTap.x,y-footerTap.y)<24)return
+       footerTap={x,y,t,answer:flipped}
+    }
+    run()
+ }
 }
 function study(c,answer=false,inspect=false){
  showing=c;flipped=answer;browsing=inspect
@@ -157,7 +171,7 @@ function study(c,answer=false,inspect=false){
  }else if(answer){
    const choices=nextReview(c,d,Math.max(Date.now(),(c.lastReview||0)+1))
    choices.forEach((v,i)=>{
-     const b=button('',()=>rate(i),'grade g'+i)
+     const b=button('',reviewTap(()=>rate(i)),'grade g'+i)
      b.append(el('small','',v.label),el('span','',labels[i]))
      bar.append(b)
    })
@@ -165,7 +179,7 @@ function study(c,answer=false,inspect=false){
    frame.onclick=e=>{
      if(!e.target.closest('button,a,summary,input,textarea,select,[contenteditable]')&&!window.getSelection()?.toString())study(c,true)
    }
-   bar.append(button('Show answer',()=>study(c,true),'primary'))
+   bar.append(button('Show answer',reviewTap(()=>study(c,true)),'primary'))
  }
 }
 async function save(e){
@@ -203,15 +217,17 @@ async function rate(index){
  if(mode!=='review'||!flipped||browsing||locked)return
  const card=showing
  // A card can stay flipped for minutes, or across the study-day boundary.
- const at=Math.max(Date.now(),(card.lastReview||0)+1)
  const deck=model.decks.find(d=>d.id===card.deckId)
- const {due,interval}=nextReview(card,deck,at)[index].card
- if(await save(event('rate',{card:card.id,rating:index+1,parent:card.head||null,due,interval},at))&&showing===card)overview(deckId,true)
+ if(!await save(gradeEvent(card,deck,index+1)))return
+ if(showing===card)overview(deckId,true)
+ else refreshScreen()
 }
 async function change(type,data={}){
  const card=showing
- if(!card)return
- if(await save(event(type,{card:card.id,...data}))&&showing===card)browsing?browse():overview(deckId,true)
+ if(!card||!await save(model.action(type,{card:card.id,...data})))return
+ if(showing!==card)refreshScreen()
+ else if(browsing)browse()
+ else overview(deckId,true)
 }
 async function undo(){
  const last=canUndo()
@@ -221,7 +237,7 @@ async function undo(){
     const d=model.decks.find(d=>d.id===c?.deckId)
     // Undo the last card of a session directly from the completion screen.
     if((mode==='review'||mode==='overview')&&!browsing&&d&&d.ancestorIds.includes(deckId)){
-       if(model.accepted.some(e=>e.id===last.id)||c.suspended||c.buriedUntil>=day(Date.now(),d.options.rollover))overview(deckId)
+       if((last.type==='rate'&&(c.head??null)!==(last.parent??null))||model.accepted.some(e=>e.id===last.id)||c.suspended||c.buriedUntil>=day(Date.now(),d.options.rollover))overview(deckId)
        else study(c)
     }else refreshScreen()
  }
@@ -276,7 +292,7 @@ function settings(){
    input.disabled=model.prefs.original&&k==='example'
    input.onchange=async()=>{
       const value=input.checked
-      if(!await save(event('settings',{changes:{[k]:value}})))input.checked=!value
+      if(!await save(model.action('settings',{changes:{[k]:value}})))input.checked=!value
       if(k==='original')settings()
    }
    row.append(el('span','',title),input)
@@ -321,7 +337,8 @@ function refreshScreen(){
  }
  else if(mode==='review'&&showing){
     const c=model.cards.get(showing.id)
-    if(!c||c.head!==showing.head||c.suspended!==showing.suspended||c.buriedUntil!==showing.buriedUntil){
+    const unavailable=!browsing&&c&&(c.suspended||(c.buriedUntil&&c.buriedUntil>=day(Date.now(),model.decks.find(d=>d.id===c.deckId).options.rollover)))
+    if(!c||unavailable||c.head!==showing.head||c.suspended!==showing.suspended||c.buriedUntil!==showing.buriedUntil){
        if(browsing)browse()
        else overview(deckId)
        announce('That card changed on another device.')
@@ -351,7 +368,15 @@ async function refresh(){
         }
         if(!locked&&(mode==='home'||mode==='overview')&&document.activeElement?.tagName!=='SELECT')refreshScreen()
       }
-      let version=revision,data=await api.sync()
+      let version=revision,data,offline=false
+      try{data=await api.sync()}
+      catch{
+         // A failed note or preference download must not hide grades that
+         // have already made it into the local database.
+         data=await api.snapshot()
+         if(!model&&!data.doc.cards.length&&!data.notes.length)throw Error('No offline collection')
+         offline=true
+      }
       // A local grade may have committed after sync read its snapshot.
       while(locked||version!==revision){
         if(saving)await saving
@@ -361,6 +386,11 @@ async function refresh(){
       update(data)
       announce(data.pending?'Saved offline · Tap Sync to retry':'')
       refreshScreen()
+      if(offline){
+         mediaMessage(data.offline.missing.length?'Some media is missing · Sync to finish':'Ready offline')
+         announce('Offline · Reviews are saved on this device')
+         return
+      }
       if(model.cards.size){
         try{
           if(data.offline.missing.length){
@@ -402,7 +432,7 @@ if(globalThis.SeiunCards){
  menu.append(report)
  $('settings').after(more,menu)
 }
-$('undo').onclick=undo
+$('undo').onclick=()=>{$('undo').blur();undo()}
 $('settings').onclick=()=>{if(model)settings()}
 sync.onclick=refresh
 document.addEventListener('keydown',e=>{

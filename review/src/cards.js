@@ -199,7 +199,10 @@ export function cardView(api){
    const active=()=>gen===generation
    const imported=card.front||''
    target.classList.toggle('paper',!imported||imported.includes('front-vocab')||imported.includes('ig-prompt'))
-   if(!answer){
+   // A cloze card's raw word can include the hidden answer. Always use the
+   // imported question markup for this card type, including older packs.
+   const cloze=!answer&&imported&&/class=["'][^"']*\bcloze\b/i.test(imported)
+   if(!answer&&!cloze){
      const prompt=front(card,prefs)
      const plainRecall=prompt.classList.contains('recall')&&!/\[(sound|tts):|<audio\b/i.test(imported)
      if(!prefs.original||!imported||plainRecall){target.append(prompt);return}

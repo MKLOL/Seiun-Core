@@ -156,3 +156,112 @@ test('new gathering precedes sorting and same-day ordering is stable across repl
  const ids=q=>q.next.filter(c=>c.state===2).map(c=>c.id)
  assert.notDeepEqual(ids(q),ids(get(load(doc,[],tomorrow),tomorrow)))
 })
+
+test('replaying after travel keeps learning steps in their original queue at a different local rollover',()=>{
+ const doc=fixture(1,0,{reviewLimit:0})
+ const before=new Date(2027,0,16,3,56).getTime()
+ for(const [when,interval,interday] of [[before,10/1440,false],[now,1,true]]){
+   const e={...rate(doc.cards[0],3,when),due:when+600000,interval}
+   for(const grade of [e,{...e,interday}]){
+     const m=load(doc,[grade],grade.due)
+     assert.equal(m.cards.get('n0').interday,interday)
+     assert.equal(get(m,grade.due).learning,interday?0:1)
+   }
+ }
+})
+test('added order combines Anki timestamp IDs and mined timestamps, never hash order',()=>{
+ const doc=fixture(0,1,{reviewOrder:9})
+ doc.cards[0].id=String(now-86400000-1500)
+ const notes=['f','a'].map((ch,i)=>({v:1,word:ch,id:ch.repeat(64),created:now-86400000-2000+i*1000,media:[]}))
+ const events=notes.map(n=>({...rate({id:'m-'+n.id},4,n.created),due:now-8*3600000,interval:1}))
+ const order=()=>get(reconstruct(doc,notes,events,now)).next.map(c=>c.word)
+ assert.deepEqual(order(),['f','r0','a'])
+ doc.decks[0].options.reviewOrder=10
+ assert.deepEqual(order(),['a','r0','f'])
+})
+
+test('learn ahead alternates cards instead of asking the same failed question immediately',()=>{
+ const doc=fixture()
+ doc.cards=[card('again',1),card('second',1,{due:now+480000})]
+ const m=load(doc)
+ m.apply(rate(m.cards.get('again'),1))
+ assert.equal(get(m).next[0].id,'second')
+ m.apply(rate(m.cards.get('second'),4,now+100))
+ assert.equal(get(m,now+100).next[0].id,'again')
+})
+
+test('an accepted grade clears a competing sibling burial, but not a later explicit burial',()=>{
+ const doc=fixture(2,0,{buryNew:true})
+ for(const c of doc.cards)c.noteId='siblings'
+ const grades=doc.cards.map((c,i)=>rate(c,3,now+i*1000))
+ const t=now+700000
+ assert.deepEqual(get(load(doc,grades,t),t).next.map(c=>c.id),['n0','n1'])
+ const hide=event('bury',{card:'n1'},now+2000)
+ assert.deepEqual(get(load(doc,[...grades,hide],t),t).next.map(c=>c.id),['n0'])
+})
+
+test('released suspended and buried day steps still obey review limits on legacy imports',()=>{
+ for(const ankiQueue of [-1,-2,-3]){
+   const doc=fixture(0,0,{reviewLimit:0})
+   doc.cards=[900,Math.floor(now/1000)].map(ankiDue=>card(String(ankiDue),3,{
+      ankiQueue,ankiDue,due:ankiDue===900?now-8*3600000:now,suspended:ankiQueue===-1,buried:ankiQueue===-1?null:'2027-01-14',
+   }))
+   const events=doc.cards.map(c=>event('suspend',{card:c.id,value:false},now))
+   const q=get(load(doc,events))
+   assert.equal(q.limited,true)
+   assert.deepEqual(q.next.map(c=>c.ankiDue),[Math.floor(now/1000)])
+ }
+})
+
+test('a late offline grade cannot replace a longer chain of independent study sessions',()=>{
+ const doc=fixture(1),c=doc.cards[0]
+ const late=rate(c,4),first=rate(c,1,now+60000)
+ const second={...rate(c,3,now+121000),parent:first.id}
+ const third={...rate(c,3,now+725000),parent:second.id}
+ for(const events of [[late,first,second,third],[third,second,first,late],[second,late,third,first]]){
+   const m=load(doc,events)
+   assert.deepEqual(m.accepted,[first,second,third])
+   assert.deepEqual(m.conflicts,[late])
+   assert.equal(m.cards.get(c.id).head,third.id)
+   assert.equal(m.cards.get(c.id).reps,3)
+   assert.equal(m.decks[0].newUsed,1)
+   const undo=[third,second].map(e=>event('undo',{target:e.id},now+800000))
+   assert.deepEqual(load(doc,[...events,...undo]).accepted,[late])
+ }
+})
+
+test('a backward clock correction keeps parents before children, including when undo arrives first',()=>{
+ const doc=fixture(1),c=doc.cards[0]
+ const a=rate(c,1),b={...rate(c,3,now-5000),parent:a.id}
+ const undo=event('undo',{target:a.id},now-10000)
+ for(const events of [[b,a],[a,b,undo],[undo,b,a]]){
+    const m=load(doc,events)
+    assert.deepEqual(m.accepted,[a,b])
+    assert.equal(m.conflicts.length,0)
+    assert.equal(m.cards.get(c.id).reps,2)
+    assert.equal(m.cards.get(c.id).head,b.id)
+    assert.ok(m.cards.get(c.id).lastReview>a.time)
+ }
+})
+
+test('a slower device can reverse a synced suspension, burial and preference after cold restart',()=>{
+ const doc=fixture(2),fast=now+600000
+ const events=[event('suspend',{card:'n0',value:true},fast),event('bury',{card:'n1'},fast),
+   event('settings',{changes:{example:true}},fast),event('settings',{changes:{deckId:'mined',newMix:1}},fast)]
+ const live=load(doc,events)
+ for(const [type,data] of [['suspend',{card:'n0',value:false}],['bury',{card:'n1',value:false}],
+   ['settings',{changes:{example:false}}],['settings',{changes:{deckId:'mined',newMix:2}}]]){
+    const e=live.action(type,data,now)
+    assert.ok(e.time>fast)
+    live.apply(e)
+    events.push(e)
+ }
+ const cold=load(doc,events.reverse())
+ assert.deepEqual(cold.cards,live.cards)
+ assert.deepEqual(cold.decks,live.decks)
+ assert.deepEqual(cold.prefs,live.prefs)
+ assert.equal(cold.prefs.example,false)
+ assert.equal(cold.decks[0].options.newMix,2)
+ assert.equal(get(cold).fresh,2)
+ assert.equal(cold.action('settings',{changes:{original:true}},now).time,now)
+})

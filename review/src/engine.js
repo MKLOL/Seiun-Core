@@ -1,4 +1,4 @@
-import {preview,studyDayStart,retrievability} from './schedule.js'
+import {preview,studyDayStart,retrievability,dueAt} from './schedule.js'
 
 export const defaults={furigana:true,example:false,original:false,autoplay:true}
 export const blank=()=>({v:1,cards:[],media:{},decks:[{id:'mined',name:'Mining',options:{newLimit:20,reviewLimit:200,rollover:4}}],defaultDeck:'mined',offline:[]})
@@ -19,8 +19,76 @@ export function noteCard(note,collection){
    position:note.created,interval:0,state:0,due:0,reps:0,lapses:0}
 }
 
-const interday=c=>(c.state===1||c.state===3)&&(c.interday??(c.ankiQueue===3))
+const interday=c=>(c.state===1||c.state===3)&&(c.interday??(c.ankiQueue===3||(c.ankiQueue<0&&c.ankiDue<=10000000)))
 const buryable=(c,o)=>c.state===0?o.buryNew:c.state===2?o.buryReviews:interday(c)&&o.buryLearning
+
+// Older packs stored rollover as an instant without the original timezone.
+// Recover the nearest calendar day at that rollover. Explicit dates are exact.
+function localDue(c,date,rollover=4){
+ if(c.state!==2&&!interday(c)){
+   delete c.dueDay
+   return
+ }
+ if(!date&&Number.isSafeInteger(c.due)&&c.due>0&&c.due%60000===0){
+    date=new Date(c.due+(12-rollover)*3600000).toISOString().slice(0,10)
+ }
+ const local=dueAt(date,rollover)
+ if(local!=null){c.dueDay=date;c.due=local}
+}
+
+export function gradeEvent(card,deck,rating,now=Date.now()){
+ const at=Math.max(now,(card.lastReview||0)+1,(card.changedAt||0)+1)
+ const {due,interval,interday,state}=nextReview(card,deck,at)[rating-1].card
+ const hour=deck.options.rollover
+ return event('rate',{card:card.id,rating,parent:card.head||null,due,interval,interday,
+   studyDay:day(now,hour),...(interday||state===2?{dueDay:day(due,hour)}:{})},at)
+}
+
+// Parent links survive a backwards clock adjustment. Walk iteratively so
+// importing years of grades in reverse order cannot overflow the call stack.
+function history(events){
+ const rates=new Map(events.filter(e=>e.type==='rate'&&[1,2,3,4].includes(e.rating)).map(e=>[e.id,e]))
+ const times=new Map()
+ for(const start of rates.values()){
+   if(times.has(start.id))continue
+   const path=[]
+   let e=start
+   while(e&&e.card===start.card&&!times.has(e.id)){
+      times.set(e.id,0)
+      path.push(e)
+      e=rates.get(e.parent)
+   }
+   let t=e?.card===start.card?times.get(e.id):0
+   while(path.length){
+      const item=path.pop()
+      t=Math.max(item.time,t+1)
+      times.set(item.id,t)
+   }
+ }
+ const at=e=>times.get(e.id)??e.time
+ const sorted=[...events].sort((a,b)=>at(a)-at(b)||a.id.localeCompare(b.id))
+ // Undo only surviving leaves. For duplicate presentations, preserve the
+ // longest remaining sequence of reviews, breaking ties by the earliest grade.
+ const targets=new Set(events.filter(e=>e.type==='undo').map(e=>e.target))
+ const undone=new Set(),losers=new Set(),best=new Map()
+ const branch=(card,parent)=>card+'/'+(parent||'')
+ for(let i=sorted.length-1;i>=0;i--){
+   const e=sorted[i]
+   const child=best.get(branch(e.card,e.id))
+   if(targets.has(e.id)&&!child&&['rate','bury','suspend'].includes(e.type)){
+      undone.add(e.id)
+   }else if(rates.has(e.id)){
+      const depth=(child?.depth||0)+1,key=branch(e.card,e.parent)
+      const other=best.get(key)
+      if(other&&other.depth>depth)losers.add(e.id)
+      else{
+         if(other)losers.add(other.id)
+         best.set(key,{id:e.id,depth})
+      }
+   }
+ }
+ return {sorted,at,undone,losers}
+}
 
 export function reconstruct(collection,notes,events,now=Date.now()){
  const decks=collection.decks.map(d=>{
@@ -41,7 +109,13 @@ export function reconstruct(collection,notes,events,now=Date.now()){
      d.newUsed=d.newToday||0;d.reviewUsed=d.reviewToday||0
    }
  }
- const cards=new Map(collection.cards.map(c=>[c.id,{...c,buriedUntil:c.buried?byId.get(c.deckId)?.studyDay:null}]))
+ const cards=new Map()
+ for(const c of collection.cards){
+    const d=byId.get(c.deckId)
+    const card={...c,buriedUntil:typeof c.buried==='string'?c.buried:c.buried?d?.studyDay:null}
+    if(card.dueDay||Number.isFinite(c.ankiDue))localDue(card,c.dueDay,d?.options.rollover)
+    cards.set(c.id,card)
+ }
  for(const note of notes){
     const c=noteCard(note,collection)
     cards.set(c.id,c)
@@ -55,21 +129,22 @@ export function reconstruct(collection,notes,events,now=Date.now()){
      siblings.get(c.noteId).push(c.id)
    }
  }
- const sorted=[...events].sort((a,b)=>a.time-b.time||a.id.localeCompare(b.id))
- // Resolve leaf undo requests from newest to oldest. A surviving successor on a
- // second device depends on its parent, even if an offline undo arrived later.
- const targets=new Set(sorted.filter(e=>e.type==='undo').map(e=>e.target))
- const undone=new Set(),parents=new Set()
- for(let i=sorted.length-1;i>=0;i--){
-    const e=sorted[i]
-    if(targets.has(e.id)&&!parents.has(e.id)&&['rate','bury','suspend'].includes(e.type)){
-       undone.add(e.id)
-    }else if(e.type==='rate'&&e.parent&&[1,2,3,4].includes(e.rating))parents.add(e.parent)
+ const {sorted,at,undone,losers}=history(events)
+ const settingsTime=new Map()
+ const settingsKeys=changes=>changes.deckId?['order/'+changes.deckId]:Object.keys(changes)
+ // An action must follow the version of this particular card or preference the
+ // user saw. A fast clock on another device must not affect unrelated cards.
+ function action(type,data,now=Date.now()){
+    const c=cards.get(data.card)
+    const prior=type==='settings'?Math.max(0,...settingsKeys(data.changes).map(k=>settingsTime.get(k)||0)):c?.changedAt||0
+    if(type==='bury'&&data.value!==false)data={...data,studyDay:day(now,byId.get(c.deckId).options.rollover)}
+    return event(type,data,Math.max(now,prior+1))
  }
  const prefs={...defaults},accepted=[],conflicts=[]
  function apply(e){
     if(undone.has(e.id)||e.type==='undo')return
     if(e.type==='settings'){
+      for(const k of settingsKeys(e.changes||{}))settingsTime.set(k,e.time)
       for(const k of Object.keys(defaults))if(typeof e.changes?.[k]==='boolean')prefs[k]=e.changes[k]
       const deck=byId.get(e.changes?.deckId)
       if(deck&&[0,1,2].includes(e.changes.newMix))deck.options.newMix=e.changes.newMix
@@ -78,18 +153,22 @@ export function reconstruct(collection,notes,events,now=Date.now()){
     const c=cards.get(e.card)
     if(!c)return
     const d=byId.get(c.deckId)
-    if(e.type==='suspend'){c.suspended=!!e.value;accepted.push(e);return}
-    if(e.type==='bury'){c.buriedUntil=e.value===false?null:day(e.time,d.options.rollover);accepted.push(e);return}
+    if(e.type==='suspend'){c.changedAt=e.time;c.suspended=!!e.value;accepted.push(e);return}
+    if(e.type==='bury'){c.changedAt=e.time;c.buriedUntil=e.value===false?null:e.studyDay??day(e.time,d.options.rollover);accepted.push(e);return}
     if(e.type!=='rate'||![1,2,3,4].includes(e.rating))return
     // A second device answering the same presentation must not double the interval.
-    if((c.head||null)!==(e.parent||null)){conflicts.push(e);return}
-    const next=preview(c,e.time,d.options)[e.rating-1].card
+    if(losers.has(e.id)||(c.head||null)!==(e.parent||null)){conflicts.push(e);return}
+    const next=preview(c,at(e),d.options)[e.rating-1].card
     // A timezone change cannot silently reroll a previously accepted interval.
     if(Number.isSafeInteger(e.due)&&e.due>e.time&&Number.isFinite(e.interval)&&e.interval>0){
       next.due=e.due;next.interval=e.interval
-    }
-    const date=day(e.time,d.options.rollover)
-    if(next.state===1||next.state===3)next.interday=day(next.due,d.options.rollover)!==date
+      // A new timezone can move the same ten minutes across rollover. Older
+      // events stored day steps as whole days, short steps as day fractions.
+      if(next.state===1||next.state===3)next.interday=typeof e.interday==='boolean'?e.interday:Number.isInteger(e.interval)
+      localDue(next,e.dueDay,d.options.rollover)
+    }else if(next.state===2||interday(next))next.dueDay=day(next.due,d.options.rollover)
+    else delete next.dueDay
+    const date=e.studyDay??day(e.time,d.options.rollover)
     if(date===day(now,d.options.rollover)){
       for(const id of d.ancestorIds){
         const deck=byId.get(id)
@@ -101,7 +180,11 @@ export function reconstruct(collection,notes,events,now=Date.now()){
     }
     for(const id of siblings.get(c.noteId)||[]){
       const sibling=cards.get(id)
-      if(id!==c.id&&!sibling.suspended&&sibling.due<=e.time&&buryable(sibling,d.options))sibling.buriedUntil=date
+      const due=sibling.dueDay?sibling.dueDay<=date:sibling.due<=at(e)
+      if(id!==c.id&&!sibling.suspended&&due&&buryable(sibling,d.options)){
+         sibling.buriedUntil=date
+         sibling.changedAt=at(e)
+      }
     }
     const threshold=d.options.leechThreshold??8
     if(threshold>0&&next.lapses>c.lapses&&next.lapses>=threshold&&
@@ -109,14 +192,15 @@ export function reconstruct(collection,notes,events,now=Date.now()){
       next.tags=[...new Set([...(c.tags||[]),'leech'])]
       if(d.options.suspendLeeches)next.suspended=true
     }
-    cards.set(e.card,{...next,head:e.id})
+    cards.set(e.card,{...next,head:e.id,changedAt:at(e),buriedUntil:null})
     accepted.push(e)
  }
  for(const e of sorted)apply(e)
  // A local grade follows the state on screen. Avoid replaying years of answers per tap.
  const days=new Map(decks.map(d=>[d.options.rollover,day(now,d.options.rollover)]))
- const expired=()=>[...days].some(([hour,date])=>day(Date.now(),hour)!==date)
- return {cards,decks,prefs,accepted,conflicts,apply,expired}
+ const offset=new Date(now).getTimezoneOffset()
+ const expired=()=>new Date().getTimezoneOffset()!==offset||[...days].some(([hour,date])=>day(Date.now(),hour)!==date)
+ return {cards,decks,prefs,accepted,conflicts,apply,action,expired}
 }
 
 // Merge evenly spaced positions in each queue, preferring reviews on ties.
@@ -162,13 +246,16 @@ export function queue(model,d,now=Date.now()){
  const gather=[(a,b)=>byDeck(a,b)||position(a,b),position,(a,b)=>position(b,a),byNote,shuffle,
    (a,b)=>byDeck(a,b)||byNote(a,b)]
  const display=[ordinal,null,(a,b)=>ordinal(a,b)||shuffle(a,b),(a,b)=>byNote(a,b)||ordinal(a,b),shuffle]
+ // Anki card IDs encode creation time. Locally mined IDs are content hashes.
+ const added=c=>c.created??(Number(c.id)||0)
+ const byAdded=(a,b)=>added(a)-added(b)||a.id.localeCompare(b.id)
  const byInterval=(a,b)=>a.interval-b.interval
  const byEase=(a,b)=>(b.memory?.difficulty??0)-(a.memory?.difficulty??0)
  const recall=c=>retrievability(c,now,members.get(c.deckId).options)
  const overdue=c=>(now-c.due)/Math.max(1,c.interval)
  const reviewOrder=[due,(a,b)=>due(a,b)||byDeck(a,b),(a,b)=>byDeck(a,b)||due(a,b),byInterval,
    (a,b)=>byInterval(b,a),byEase,(a,b)=>byEase(b,a),(a,b)=>recall(a)-recall(b),shuffle,
-   (a,b)=>a.id.localeCompare(b.id),(a,b)=>b.id.localeCompare(a.id),(a,b)=>recall(b)-recall(a),
+   byAdded,(a,b)=>byAdded(b,a),(a,b)=>recall(b)-recall(a),
    (a,b)=>overdue(b)-overdue(a)][o.reviewOrder]??due
 
  // Intraday learning ignores daily limits. Due interday steps use review
@@ -208,7 +295,11 @@ export function queue(model,d,now=Date.now()){
  const next=ready.concat(mix(reviews,fresh,o.newMix,d.reviewUsed,d.newUsed))
  const later=learning.filter(c=>c.due>now)
  const ahead=today.filter(c=>c.due>now&&c.due-now<=(o.learnAheadSecs??1200)*1000)
- if(!next.length&&ahead.length)next.push(ahead[0])
+ if(!next.length&&ahead.length){
+    // Avoid drilling the same failed card while another learning step is available.
+    const last=model.accepted.findLast(e=>e.type==='rate')?.card
+    next.push(ahead.length>1&&ahead[0].id===last?ahead[1]:ahead[0])
+ }
  return {all,live,buried,review:rv.length,learning:ready.length+ahead.length+across.length,
    fresh:fresh.length,next,later,limited}
 }

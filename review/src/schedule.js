@@ -88,10 +88,25 @@ export function migrate(card, history = [], options = {}, onPrediction) {
   return {...card, memory, lastReview, reps: card.reps ?? history.length}
 }
 
+function checkRollover(rollover) {
+  if (!Number.isInteger(rollover) || rollover < 0 || rollover > 23) throw new RangeError('Invalid rollover hour')
+}
+
+// A date alone parses as UTC. Including the rollover time keeps it local, even
+// on a daylight-saving transition. Reject normalized dates such as February 30.
+export function dueAt(dayString, rollover = 4) {
+  checkRollover(rollover)
+  if (typeof dayString !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dayString)) return null
+  const due = new Date(dayString + 'T' + String(rollover).padStart(2, '0') + ':00:00')
+  const [year, month, date] = dayString.split('-').map(Number)
+  if (due.getFullYear() !== year || due.getMonth() + 1 !== month || due.getDate() !== date) return null
+  return due.valueOf()
+}
+
 // Use local calendar arithmetic for the queue. A daylight-saving day may be 23 or 25 hours.
 export function studyDayStart(nowMs, rollover = 4, offsetDays = 0) {
   checkTime(nowMs)
-  if (!Number.isInteger(rollover) || rollover < 0 || rollover > 23) throw new RangeError('Invalid rollover hour')
+  checkRollover(rollover)
   const d = new Date(nowMs)
   const anchor = day => new Date(d.getFullYear(), d.getMonth(), day, rollover).valueOf()
   const today = d.getDate()

@@ -277,6 +277,8 @@ const result=await preview.evaluate(async()=>{
    await view.render(c,{original,furigana:true,example:true,autoplay:false},answer,target)
    return target
  }
+ const hidden=await node({word:'{{c1::moon}}',front:'The <span class="cloze">[...]</span> is out.',back:'The moon is out.'})
+ if(hidden.textContent!=='The [...] is out.')throw Error('Cloze prompt exposed a hidden word')
  const prompts=[]
  for(const original of [false,true]){
    for(const [kind,front] of [

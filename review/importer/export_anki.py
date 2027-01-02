@@ -184,6 +184,39 @@ def static_html(body, media):
     return str(doc)
 
 
+TYPE_MARKER = re.compile(r"\[\[type:(.*?)\]\]")
+
+
+def typed_answers(front, back, values, ordinal, collection):
+    """Resolve the placeholders Anki normally handles in its interactive reviewer."""
+    if "[[type:" not in front and "[[type:" not in back:
+        return front, back, ""
+    answers = []
+    remaining = Counter(TYPE_MARKER.findall(back))
+
+    def replace(match):
+        spec = match[1]
+        # FrontSide may copy the input marker above the actual answer.
+        remaining[spec] -= 1
+        if remaining[spec]:
+            return ""
+        *filters, name = spec.split(":")
+        # nc affects comparison of typed input, not the displayed answer.
+        if name not in values or set(filters) - {"nc", "cloze"}:
+            raise ValueError("Unsupported Anki type-in field or filter")
+        answer = values[name]
+        if "cloze" in filters:
+            answer = collection.extract_cloze_for_typing(answer, ordinal + 1)
+        if not answer.strip():
+            raise ValueError("Empty Anki type-in answer")
+        answers.append(answer)
+        return answer
+
+    front = TYPE_MARKER.sub("", front)
+    back = TYPE_MARKER.sub(replace, back)
+    return front, back, " ".join(answers)
+
+
 def history(rows):
     result = defaultdict(list)
     for row in rows:
@@ -230,6 +263,7 @@ def timing(row, options, today, study_date):
     state, queue, due = row["type"], row["queue"], row["due"]
     if row["odid"] or queue not in (-3, -2, -1, 0, 1, 2, 3) or state not in (0, 1, 2, 3):
         raise ValueError("Unsupported queue or filtered card")
+    calendar = {}
     if not state:
         due_ms = 0
     elif state in (1, 3) and (queue == 1 or due > 10000000):
@@ -237,6 +271,7 @@ def timing(row, options, today, study_date):
     else:
         # day numbers use Anki's negotiated local day, including DST and creation offset.
         local_day = study_date + timedelta(days=due - today)
+        calendar["dueDay"] = local_day.isoformat()
         due_ms = int(datetime.combine(local_day, time(options["rollover"])).timestamp() * 1000)
     steps = options["learningSteps"] if state == 1 else options["relearningSteps"]
     left = row["left"] % 1000
@@ -245,7 +280,7 @@ def timing(row, options, today, study_date):
                 buried=study_date.isoformat() if queue in (-2, -3) else None,
                 interval=row["ivl"], reps=row["reps"], lapses=row["lapses"], step=step,
                 factor=row["factor"], data=json.loads(row["data"] or "{}"),
-                ankiQueue=queue, ankiDue=due)
+                ankiQueue=queue, ankiDue=due, **calendar)
 
 
 def render(db, collection, media):
@@ -276,17 +311,24 @@ def render(db, collection, media):
             return next((lookup[key.lower()] for key in keys if lookup.get(key.lower(), "").strip()), "")
         word = next((lookup[k] for k in ["expression", "word", "term", "vocabulary", "kanji", "japanese", "front"] if lookup.get(k)), next(iter(values.values())))
         word = html.unescape(strip_html(word)).strip()
-        out = collection.get_card(cid).render_output()
+        native = collection.get_card(cid)
+        # sched.today unburies expired cards only in the disposable collection.
+        # The immutable snapshot can still have yesterday's burial flags.
+        if row["queue"] in (-2, -3) and native.queue >= 0:
+            row = dict(row, queue=native.queue)
+        out = native.render_output()
         log = events[cid]
-        front = static_html(media.av(out, out.question_text), media)
-        back = static_html(media.av(out, out.answer_text), media)
+        front, back, typed = typed_answers(media.av(out, out.question_text), media.av(out, out.answer_text),
+                                           values, row["ord"], collection)
+        front = static_html(front, media)
+        back = static_html(back, media)
         # Preserve native furigana and abbreviate large dictionary HTML just as the installed template does.
         answer = BeautifulSoup(back, "html.parser")
         gloss = answer.select_one(".ig-word-translation")
         meaning = gloss.get_text(" ", strip=True) if gloss else ""
         if not meaning:
             meaning = html.unescape(strip_html(field("WordTranslation", "SelectionText", "Meaning", "English",
-                                                    "keyword", "MainDefinition", "Glossary"))).strip()
+                                                    "keyword", "MainDefinition", "Glossary") or typed)).strip()
         card = dict(id=str(cid), noteId=str(row["nid"]), deckId=did, word=word,
                     front=front, back=back,
                     reading=field("ExpressionFurigana", "ExpressionReading", "Furigana", "Reading",

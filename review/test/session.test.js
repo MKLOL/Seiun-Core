@@ -49,8 +49,13 @@ test('native note keeps all media, user deck and word separate from media markup
  assert.ok(nextReview(c,blank().decks[0],epoch).length===4)
 })
 function server(){
- const doc=fixture(), bytes=gzipSync(JSON.stringify(doc))
- const files=new Map([['study/v1/manifest',Buffer.from(JSON.stringify({v:1,fsrs:7,cards:3,media:0,root:[hash(bytes)]}))],['study/v1/data/'+hash(bytes),bytes]])
+ const files=new Map()
+ function publish(doc){
+   const bytes=gzipSync(JSON.stringify(doc))
+   files.set('study/v1/data/'+hash(bytes),bytes)
+   files.set('study/v1/manifest',Buffer.from(JSON.stringify({v:1,fsrs:7,cards:doc.cards.length,media:Object.keys(doc.media).length,root:[hash(bytes)]})))
+ }
+ publish(fixture())
  let offline=false
  function rpc(account){
    return async(op,key,value)=>{
@@ -61,7 +66,19 @@ function server(){
      if(op==='list')return [...files].filter(([k])=>k.startsWith(key)).map(([k,v])=>({key:k,etag:'sha256:'+hash(v)}))
    }
  }
- return {files,rpc,disconnect:()=>offline=true,reconnect:()=>offline=false}
+ return {files,rpc,publish,disconnect:()=>offline=true,reconnect:()=>offline=false}
+}
+function delayRead(rpc,name){
+ const started=Promise.withResolvers(),resume=Promise.withResolvers()
+ const transport=async(...args)=>{
+   const value=await rpc(...args)
+   if(args[0]==='get'&&args[1]==='study/v1/'+name){
+     started.resolve()
+     await resume.promise
+   }
+   return value
+ }
+ return {transport,started:started.promise,resume:resume.resolve}
 }
 test('outbox survives offline exit and another device picks up exactly one review and settings',async()=>{
  const s=server(),user=randomUUID()
@@ -95,6 +112,70 @@ test('bad checksum cannot replace cached collection',async()=>{
  s.files.set('study/v1/manifest',Buffer.from(JSON.stringify({v:1,fsrs:7,root:[hash2]})))
  await assert.rejects(api.sync(),/verification failed/)
  assert.equal((await api.snapshot()).doc.cards.length,3)
+})
+
+test('an open tab adopts a collection another tab installed for the same account',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID())
+ const a=await connect(rpc)
+ await a.sync()
+ const b=await connect(rpc),updated=fixture()
+ updated.cards.push({...updated.cards[0],id:'new'})
+ s.publish(updated)
+ await b.sync()
+ assert.deepEqual((await a.sync()).doc,updated)
+ updated.cards.push({...updated.cards[0],id:'newer'})
+ s.publish(updated)
+ await b.sync()
+ s.disconnect()
+ assert.deepEqual((await a.snapshot()).doc,updated)
+})
+
+test('a delayed manifest cannot replace a newer collection installed by another tab',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID()),delay=delayRead(rpc,'manifest')
+ const a=await connect(delay.transport),b=await connect(rpc)
+ const pending=a.sync()
+ await delay.started
+ const updated=fixture()
+ updated.cards.push({...updated.cards[0],id:'new'})
+ s.publish(updated)
+ await b.sync()
+ delay.resume()
+ assert.deepEqual((await pending).doc,updated)
+ const reopened=await connect(rpc)
+ assert.deepEqual((await reopened.snapshot()).doc,updated)
+})
+
+test('a failed pull waits for the remaining reads and writes before returning',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID()),failed=Promise.withResolvers()
+ s.files.set('study/v1/duplicates',Buffer.from('true'))
+ const delay=delayRead(rpc,'duplicates')
+ const api=await connect(async(...args)=>{
+    if(args[0]==='list'&&args[1]==='study/v1/notes/'){
+       failed.resolve()
+       throw Error('offline')
+    }
+    return delay.transport(...args)
+ })
+ let returned=false
+ const pending=assert.rejects(api.sync(),/offline/).then(()=>{returned=true})
+ await Promise.all([failed.promise,delay.started])
+ await new Promise(setImmediate)
+ const early=returned
+ delay.resume()
+ await pending
+ assert.equal(early,false)
+ assert.equal((await api.snapshot()).duplicates,true)
+})
+
+test('a delayed sync cannot overwrite a newly confirmed duplicate policy',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID()),delay=delayRead(rpc,'duplicates')
+ const a=await connect(delay.transport),b=await connect(rpc)
+ const pending=a.sync()
+ await delay.started
+ await b.setDuplicates(true)
+ delay.resume()
+ assert.equal((await pending).duplicates,true)
+ assert.equal((await b.snapshot()).duplicates,true)
 })
 
 test('a stale undo cannot erase a later grade, even if sync delivered undo first',async()=>{

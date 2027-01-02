@@ -16,6 +16,7 @@ npm test
 npm run build
 node test/browser.mjs
 node test/playback.mjs
+node --test test/interactions.mjs
 python3 -m unittest discover -s test
 (cd importer && ./anki-python -m unittest test_export_anki)
 ```
@@ -34,8 +35,8 @@ Seiun uses FSRS-7. Intervals, learning delays and the order of individual cards 
 
 * The host supplies an opaque account ID, bounded reads, listings and restricted writes. See `src/store.js`, [Android](../android/kotlin/moe/sui/booksync/StudySync.kt), [Apple](../apple/Study/StudySync.swift), [games](../android/java/moe/sui/anki/StudyNote.java) and [desktop](desktop.py). The page never handles bearer tokens. Use an isolated origin and block navigation.
 * In the user's `study/v1/` namespace, `manifest` activates verified content-addressed `data/` blocks. `known` indexes imported words. `notes/` stores new cards with compressed attachments. The normal ID is SHA-256 of the trimmed NFC expression. When `duplicates` is true, another copy gets its own ID. Bind retries to the original ID.
-* The immutable `events/` log contains UUID-keyed actions. Ratings name the preceding accepted rating. Concurrent grades of one presentation count once. Undo cannot invalidate a later accepted grade. The server modification cursor overlaps the last minute, and a full listing runs periodically. The client verifies checksums before advancing a cursor.
-* The scheduler uses the FSRS-7 model in [ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) with fractional elapsed days, deterministic interval fuzz, deck retention, daily limits, rollover and learning steps. The importer replays study history after the last reset, preserving the original due dates. It estimates memory only for a learned card without usable history. Optional fitting uses an earlier training window and a chronological holdout.
+* The immutable `events/` log contains UUID-keyed actions. Ratings name the preceding accepted rating. Concurrent grades of one presentation count once. If devices branch offline, keep the longest sequence of dependent answers and break ties by the earliest answer. Undo cannot invalidate a later accepted grade. The server modification cursor overlaps the last minute, and a full listing runs periodically. The client verifies checksums before advancing a cursor.
+* The scheduler uses the FSRS-7 model in [ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) with fractional elapsed days, deterministic interval fuzz, deck retention, daily limits, rollover and learning steps. Day-based intervals become due at the local rollover on the saved date. Older packs lack the timezone and use the calendar date nearest the stored rollover. Short learning steps keep their exact due time. The importer replays study history after the last reset, preserving the original due dates. It estimates memory only for a learned card without usable history. Optional fitting uses an earlier training window and a chronological holdout.
 * Imported templates are rendered statically in the Anki runtime. The reviewer sanitizes the result and resolves images and recordings locally. Template scripts and external resources do not run. The default front shows the word with readings. Study settings can hide readings, add the example or restore the imported front.
 
 ## One-time Anki transfer
@@ -54,5 +55,7 @@ python3 importer/verify.py "$PACK" "$EXPORT" --library "$LIBRARY"
 ```
 
 If the temporary pack was cleaned up, run `python3 book_sync.py "$PREVIOUS_PACK" --library "$LIBRARY" --restore-baseline` to download the verified media and index to a new private directory. This only reads the account. It does not create a second Anki backup.
+
+For an older pack that predates calendar due dates, use the original export time zone when extending it. The importer checks that each new date matches the existing rollover timestamp. Old typed-answer cards that still contain literal markers need reconciliation before a new rendering can replace them. An extension never rewrites existing study content.
 
 For additions only, reuse the earlier pack or pass `--baseline "$PREVIOUS_PACK"` to the packer. Add `--extend` to both upload commands. Existing IDs, content, schedules, media and deck options must match. If the source changed an existing card, reconcile before importing. Keep all derived material private.

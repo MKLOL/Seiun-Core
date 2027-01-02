@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,6 +92,55 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(latest['decks'][0]['reviewToday'], 0)
         self.assertEqual(latest['media']['one.bin'], old['media']['one.bin'])
         self.assertEqual(len(latest['cards']), 2)
+
+    def test_extension_clears_expired_burial_and_backfills_pinned_due_day(self):
+        due = int(datetime(2027, 1, 5, 4).timestamp() * 1000)
+        self.source['cards'][0].update(ankiQueue=-2, ankiDue=40, buried='2027-01-02', due=due)
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        old = self.server.snapshot()
+        self.add()
+        for card in self.source['cards']:
+            card.update(ankiQueue=2, buried=None, dueDay='2027-01-05')
+        out = self.root / 'next'
+        self.build(out, self.published)
+        publish(self.server, out, False, extend=True)
+        latest = self.server.snapshot()
+        self.assertEqual(latest['cards'][0], dict(old['cards'][0], ankiQueue=2, buried=None, dueDay='2027-01-05'))
+        for change in (dict(due=due+1), dict(ankiDue=41), dict(dueDay='2027-01-06'), dict(ankiQueue=1),
+                       dict(suspended=True), dict(buried='2027-01-03', ankiQueue=-2), dict(back='changed')):
+            edited = copy.deepcopy(latest)
+            edited['cards'][0].update(change)
+            with self.assertRaisesRegex(ValueError, 'Existing cards changed'):
+                check_additions(old, edited)
+        for change in (dict(dueDay='2027-01-06'), dict(dueDay=None), {}):
+            edited = copy.deepcopy(latest)
+            edited['cards'].append(dict(edited['cards'][0], id='3'))
+            del edited['cards'][0]['dueDay']
+            edited['cards'][0].update(change)
+            with self.assertRaisesRegex(ValueError, 'Existing cards changed'):
+                check_additions(latest, edited)
+
+    def test_burial_expiry_and_due_day_follow_native_queue(self):
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        old = self.server.snapshot()
+        for state, anki_due, restored in ((0, 7, 0), (1, 7, 3), (2, 7, 2), (3, 7, 3), (3, 1770172800, 1)):
+            old['cards'][0].update(state=state, ankiQueue=-3, ankiDue=anki_due, buried='2027-01-02',
+                                   due=int(datetime(2027, 1, 5, 4).timestamp() * 1000))
+            latest = copy.deepcopy(old)
+            latest['cards'].append(dict(latest['cards'][0], id='2'))
+            latest['cards'][0].update(ankiQueue=restored, buried=None)
+            with self.assertRaisesRegex(ValueError, 'Existing cards changed'):
+                check_additions(old, latest)
+            latest['decks'][0].update(studyDay='2027-01-03', newToday=0, reviewToday=0)
+            check_additions(old, latest)
+            latest['cards'][0]['dueDay'] = '2027-01-05'
+            if restored in (2, 3):
+                check_additions(old, latest)
+            else:
+                with self.assertRaisesRegex(ValueError, 'Existing cards changed'):
+                    check_additions(old, latest)
 
     def test_extend_backfills_only_missing_queue_preferences_and_expires_day_limits(self):
         self.source['decks'][0].update(newLimitToday=0, reviewLimitToday=10)

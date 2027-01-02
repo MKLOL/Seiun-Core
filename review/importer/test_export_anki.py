@@ -8,10 +8,79 @@ from types import SimpleNamespace
 from anki import lang
 from anki.collection import Collection
 from anki.sound import SoundOrVideoTag, TTSTag
-from export_anki import Media, history, private_db, render, snapshot, static_html, timing
+from export_anki import Media, history, private_db, render, snapshot, static_html, timing, typed_answers
 
 
 class ImportTests(unittest.TestCase):
+    def test_type_answers_are_rendered_and_sanitized(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "synthetic.anki2"
+            lang.set_lang("en_US")
+            col = Collection(str(path))
+            try:
+                basic = col.models.by_name("Basic (type in the answer)")
+                note = col.new_note(basic)
+                note["Front"], note["Back"] = "食べる", "to eat"
+                col.add_note(note, 1)
+                self.assertIn("[[type:Back]]", note.cards()[0].render_output().answer_text)
+                cloze = col.models.by_name("Cloze")
+                cloze["tmpls"][0].update(qfmt="{{cloze:Text}} {{type:nc:cloze:Text}}",
+                                         afmt="{{FrontSide}}<hr id=answer>{{type:nc:cloze:Text}}")
+                col.models.update_dict(cloze)
+                fill = col.new_note(cloze)
+                fill["Text"] = "See {{c1::one::number}}, {{c2::two}}, {{c1::three}}"
+                col.add_note(fill, 1)
+                copy = Path(parent) / "copy.anki2"
+                snapshot(path, copy)
+                with closing(private_db(copy)) as db:
+                    cards = render(db, col, Media(set()))["cards"]
+                self.assertEqual(len(cards), 3)
+                for card in cards:
+                    self.assertNotIn("[[type:", card["front"] + card["back"])
+                    if card["noteId"] == str(note.id):
+                        self.assertEqual(card["front"].strip(), "食べる")
+                        expected = "to eat"
+                    else:
+                        expected = ("one, three", "two")[card["ordinal"]]
+                    self.assertTrue(card["back"].endswith(expected))
+                    self.assertEqual(card["meaning"], expected)
+            finally:
+                col.close()
+
+    def test_type_answer_variants_and_errors(self):
+        marker = "[[type:nc:Back]]"
+        fields = {"Back": "<b>café</b><script>bad()</script>"}
+        front, back, _ = typed_answers("question " + marker, marker, fields, 0, None)
+        self.assertEqual("question", front.strip())
+        self.assertEqual("<b>café</b>", static_html(back, Media(set())))
+        for invalid in ("[[type:unknown:Back]]", "[[type:Missing]]", "[[type:Empty]]"):
+            with self.assertRaisesRegex(ValueError, "type-in"):
+                typed_answers("question", invalid, fields | {"Empty": ""}, 0, None)
+
+    def test_snapshot_expired_burials_use_anki_restored_queue(self):
+        with tempfile.TemporaryDirectory() as parent:
+            path = Path(parent) / "synthetic.anki2"
+            lang.set_lang("en_US")
+            col = Collection(str(path))
+            try:
+                for state, queue in ((0, -2), (2, -3), (3, -2), (2, -1)):
+                    note = col.new_note(col.models.current())
+                    note["Front"], note["Back"] = str(state), "answer"
+                    col.add_note(note, 1)
+                    col.db.execute("update cards set type=?, queue=?, due=7 where nid=?", state, queue, note.id)
+                col.db.execute("update col set crt=crt-86400")
+            finally:
+                col.close()
+            raw, scratch = Path(parent) / "raw.anki2", Path(parent) / "scratch.anki2"
+            snapshot(path, raw)
+            snapshot(path, scratch)
+            with closing(private_db(raw)) as db, closing(Collection(str(scratch))) as col:
+                cards = render(db, col, Media(set()))["cards"]
+                self.assertEqual(db.execute("select count(*) from cards where queue in (-2,-3)").fetchone()[0], 3)
+            self.assertEqual(sorted(c["ankiQueue"] for c in cards), [-1, 0, 2, 3])
+            self.assertTrue(all(c["buried"] is None for c in cards))
+            self.assertEqual(sum(c["suspended"] for c in cards), 1)
+
     def test_snapshot_includes_committed_wal_without_touching_source(self):
         with tempfile.TemporaryDirectory() as temp:
             source = Path(temp) / "source.anki2"
@@ -122,6 +191,10 @@ class ImportTests(unittest.TestCase):
         def timed(**kwargs):
             return timing(card | kwargs, opts, 5, date(2026, 7, 4))
         self.assertEqual(datetime(2026, 7, 5, 4).timestamp()*1000, timed()["due"])
+        for change in ({}, dict(queue=-1), dict(type=1, queue=3), dict(type=3, queue=-3)):
+            self.assertEqual("2026-07-05", timed(**change)["dueDay"])
+        for change in (dict(type=0, queue=0), dict(type=1, queue=1), dict(type=3, queue=-1, due=1770172800)):
+            self.assertNotIn("dueDay", timed(**change))
         self.assertEqual(0, timed(type=0, queue=0)["due"])
         self.assertEqual(6, timed(type=0, queue=0)["position"])
         self.assertEqual(123000, timed(type=1, queue=1, due=123)["due"])

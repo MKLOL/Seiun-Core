@@ -37,6 +37,13 @@ function bytes(base64){
 async function sha(data){
  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),n=>n.toString(16).padStart(2,'0')).join('')
 }
+// Don't release the sync guard while a sibling request can still write to the cache.
+async function finishAll(tasks){
+ const results=await Promise.allSettled(tasks)
+ const failure=results.find(r=>r.status==='rejected')
+ if(failure)throw failure.reason
+ return results.map(r=>r.value)
+}
 async function each(entries,fn,workers=4){
  const iterator=entries.values()
  // Keep the delivery lock until all in-flight writes settle, even when one fails.
@@ -73,8 +80,20 @@ export async function connect(transport=request){
    loading.set(hash,fetchChunk)
    try{return await fetchChunk}finally{loading.delete(hash)}
  }
- let doc=await db.get('meta','collection')
+ let doc,version
+ // Read the version and collection together. Another tab may have changed both.
+ async function readCollection(){
+   const tx=db.transaction('meta')
+   const cached=await tx.store.get('version')
+   if(!doc||cached!==version){
+      doc=await tx.store.get('collection')
+      version=cached
+   }
+   return cached
+ }
+ await readCollection()
  const syncRoot=async()=>{
+   const previous=await readCollection()
    const body=await get('manifest')
    if(!body){
       if(doc)throw Error('Waiting for collection')
@@ -82,18 +101,22 @@ export async function connect(transport=request){
    }
    const m=JSON.parse(strFromU8(body))
    if(m.v!==1||m.fsrs!==7||!Array.isArray(m.root)||m.root.length>256)throw Error('Invalid manifest')
-   if(doc&&await db.get('meta','version')===m.root.join('/'))return
-   const files=await Promise.all(m.root.map(chunk))
+   const next=m.root.join('/')
+   if(doc&&version===next)return
+   const files=await finishAll(m.root.map(chunk))
    const compressed=new Uint8Array(files.reduce((n,v)=>n+v.length,0))
    let pos=0
    for(const f of files){compressed.set(f,pos);pos+=f.length}
    const loaded=JSON.parse(strFromU8(gunzipSync(compressed)))
    if(loaded.cards.length!==m.cards||loaded.decks.length===0||Object.keys(loaded.media).length!==m.media)throw Error('Invalid collection')
    const tx=db.transaction('meta','readwrite')
+   // A manifest or chunk response may predate a concurrent tab's installation.
+   if(await tx.store.get('version')!==previous)return readCollection()
    await tx.store.put(loaded,'collection')
-   await tx.store.put(m.root.join('/'),'version')
+   await tx.store.put(next,'version')
    await tx.done
    doc=loaded
+   version=next
  }
  async function pull(type){
     const path=prefix+type+'/'
@@ -179,6 +202,15 @@ export async function connect(transport=request){
    if(typeof enabled!=='boolean')throw Error('Invalid setting')
    return enabled
  }
+ async function syncDuplicates(){
+   const previous=await db.get('meta','duplicates')
+   const enabled=await readDuplicates()
+   if(previous===enabled)return
+   // A confirmed change made during the read takes precedence over its stale reply.
+   const tx=db.transaction('meta','readwrite')
+   if(await tx.store.get('duplicates')===previous)await tx.store.put(enabled,'duplicates')
+   await tx.done
+ }
  async function setDuplicates(enabled){
    if(typeof enabled!=='boolean'||!await rpc('put',prefix+'duplicates',JSON.stringify(enabled)))throw Error('Setting not saved')
    if(await readDuplicates()!==enabled)throw Error('Setting changed')
@@ -192,11 +224,14 @@ export async function connect(transport=request){
    if(total)for(const key of await db.getAllKeys('data'))hashes.delete(key)
    return {total,missing:[...hashes]}
  }
- const snapshot=async()=>({offline:await offlineFiles(),duplicates:(await db.get('meta','duplicates'))===true,doc:doc||blank(),notes:await db.getAll('notes'),events:await db.getAll('events'),pending:await db.count('outbox')})
+ async function snapshot(){
+    await readCollection()
+    return {offline:await offlineFiles(),duplicates:(await db.get('meta','duplicates'))===true,doc:doc||blank(),notes:await db.getAll('notes'),events:await db.getAll('events'),pending:await db.count('outbox')}
+ }
  return {record,flush,snapshot,media,setDuplicates,close:()=>db.close(),async sync(){
     await flush()
     await syncRoot()
-    await Promise.all([pull('notes'),pull('events'),readDuplicates().then(v=>db.put('meta',v,'duplicates'))])
+    await finishAll([pull('notes'),pull('events'),syncDuplicates()])
     return snapshot()
  },async offline(onProgress){
     const {total,missing}=await offlineFiles()
