@@ -17,14 +17,16 @@ nonisolated enum StudySync {
     }
 
     static func knownHashes(using client: HttpSyncKvTransport) async throws -> Set<String> {
-        var hashes = Set<String>()
-        if let response = try await client.getBounded(key: "study/v1/known", maxBytes: 16 << 20) {
-            hashes = try JSONDecoder().decode(Set<String>.self, from: response.body)
-        }
+        var hashes = try await importedHashes(using: client)
         try await client.listAll(prefix: Self.notes, since: nil) { meta in
             if meta.key.hasPrefix(Self.notes) { hashes.insert(String(meta.key.dropFirst(Self.notes.count))) }
         }
         return hashes
+    }
+
+    static func importedHashes(using client: HttpSyncKvTransport) async throws -> Set<String> {
+        guard let response = try await client.getBounded(key: "study/v1/known", maxBytes: 16 << 20) else { return [] }
+        return try JSONDecoder().decode(Set<String>.self, from: response.body)
     }
 
     static func allowsDuplicates(using client: HttpSyncKvTransport) async throws -> Bool {
@@ -116,6 +118,11 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
     let fields: [String:String]
     let media: [Attachment]
 
+    func withID(_ destination: String) -> StudyNote {
+        StudyNote(v: v, id: destination, created: created, deck: deck, model: model, source: source,
+                  word: word, reading: reading, meaning: meaning, sentence: sentence, fields: fields, media: media)
+    }
+
     @concurrent func save(using client: HttpSyncKvTransport, allowDuplicates: Bool = false) async throws {
         let data = try JSONEncoder().encode(self)
         guard data.count <= 4 << 20 else { throw StudySync.Failure.tooLarge }
@@ -125,7 +132,14 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
         let key = StudySync.notes + id
         try Task.checkCancellation()
         do {
-            _ = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
+            let receipt = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            if receipt.key != key || receipt.etag != "sha256:" + digest {
+                guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20),
+                      try JSONDecoder().decode(StudyNote.self, from: stored.body) == self else {
+                    throw HttpSyncError("Could not confirm the saved card.")
+                }
+            }
         } catch let error as HttpSyncError where error.statusCode == 412 || error.statusCode == 409 {
             // Only an identical note, including every attachment, confirms a lost reply.
             guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20) else { throw error }
@@ -133,11 +147,201 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
             // Another device claimed this expression. A fresh key is allowed only
             // once, for a collision on the canonical key with duplicates enabled.
             guard allowDuplicates, id == canonical else { throw StudySync.Failure.duplicate }
-            let copy = StudyNote(v: v, id: StudySync.identifier(UUID().uuidString), created: created,
-                                 deck: deck, model: model, source: source, word: word, reading: reading,
-                                 meaning: meaning, sentence: sentence, fields: fields, media: media)
+            let copy = withID(StudySync.identifier(UUID().uuidString))
             try await copy.save(using: client, allowDuplicates: true)
         }
+    }
+}
+
+/// Account-scoped journal of complete cards. No login credentials, source paths
+/// or dependencies on transient frames survive into the delivery step.
+actor StudyOutbox {
+    nonisolated struct Result: Sendable {
+        let uploaded: Bool
+        let allowDuplicates: Bool?
+    }
+
+    nonisolated struct Status: Equatable, Sendable {
+        var pending = 0
+        var conflictWords: [String] = []
+        var failedWords: [String] = []
+        var conflicts: Int { conflictWords.count }
+        var failed: Int { failedWords.count }
+    }
+
+    private let root: URL
+    private let initialWait: Duration
+    private var active = Set<String>()
+    private var waiting: [URL: CheckedContinuation<Result, Error>] = [:]
+    private var cache: (account: String, date: Date, imported: Set<String>)?
+
+    init(directory: URL = URL.applicationSupportDirectory.appendingPathComponent("StudyOutbox"),
+         initialWait: Duration = .milliseconds(800)) {
+        self.root = directory
+        self.initialWait = initialWait
+    }
+
+    private func folder(_ account: String) -> URL {
+        root.appendingPathComponent(StudySync.identifier(account), isDirectory: true)
+    }
+
+    private func files(_ account: String) -> [URL] {
+        let all = try? FileManager.default.contentsOfDirectory(at: folder(account), includingPropertiesForKeys: nil)
+        return (all ?? []).filter { ["pending", "conflict", "failed"].contains($0.pathExtension) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    func status(account: String) -> Status {
+        var result = Status()
+        for file in files(account) {
+            switch file.pathExtension {
+            case "pending": result.pending += 1
+            case "conflict": result.conflictWords.append((try? read(file).word) ?? "")
+            default: result.failedWords.append((try? read(file).word) ?? "")
+            }
+        }
+        return result
+    }
+
+    private func persist(_ note: StudyNote, account: String) throws -> URL {
+        guard !account.isEmpty, note.v == 1, !note.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              note.id == StudySync.identifier(note.word) else { throw StudySync.Failure.disallowed }
+        let data = try JSONEncoder().encode(note)
+        guard data.count <= 4 << 20 else { throw StudySync.Failure.tooLarge }
+        var directory = folder(account)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try directory.setResourceValues(flags)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let file = directory.appendingPathComponent("\(note.created)-\(UUID().uuidString)-\(hash).pending")
+        try data.write(to: file, options: .atomic)
+        return file
+    }
+
+    private func read(_ file: URL) throws -> StudyNote {
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard (1...(4 << 20)).contains(size) else { throw StudySync.Failure.tooLarge }
+        let data = try Data(contentsOf: file)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard file.lastPathComponent.split(separator: ".").first?.hasSuffix("-" + hash) == true
+        else { throw StudySync.Failure.disallowed }
+        return try JSONDecoder().decode(StudyNote.self, from: data)
+    }
+
+    // The first rename journals the chosen server ID *before* the conditional
+    // write, so even an allowed duplicate cannot get a new ID on lost replies.
+    private func move(_ file: URL, to target: URL) throws -> URL {
+        if file != target { try FileManager.default.moveItem(at: file, to: target) }
+        return target
+    }
+
+    private func imported(_ account: String, _ client: HttpSyncKvTransport) async throws -> Set<String> {
+        if let cache, cache.account == account, cache.date.timeIntervalSinceNow > -30 { return cache.imported }
+        let hashes = try await StudySync.importedHashes(using: client)
+        cache = (account, Date(), hashes)
+        return hashes
+    }
+
+    private func upload(_ note: StudyNote, file: inout URL, account: String,
+                        client: HttpSyncKvTransport, allowed: Bool) async throws {
+        let stem = file.deletingPathExtension()
+        let attempted = stem.pathExtension
+        if !attempted.isEmpty {
+            guard attempted.count == 64, attempted.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { throw StudySync.Failure.disallowed }
+            if let prior = try await client.getBounded(key: StudySync.notes + attempted, maxBytes: 16 << 20) {
+                if (try? JSONDecoder().decode(StudyNote.self, from: prior.body)) == note.withID(attempted) { return }
+                if attempted != note.id || !allowed { throw StudySync.Failure.duplicate }
+            }
+            if attempted != note.id {
+                guard allowed else { throw StudySync.Failure.duplicate }
+                try await note.withID(attempted).save(using: client, allowDuplicates: true)
+                return
+            }
+        }
+
+        let base = attempted.isEmpty ? stem : stem.deletingPathExtension()
+        if try await !imported(account, client).contains(note.id) {
+            file = try move(file, to: base.appendingPathExtension(note.id).appendingPathExtension("pending"))
+            do {
+                try await note.save(using: client)
+                return
+            } catch StudySync.Failure.duplicate {
+                // Another device owns this word. Resolve it without overwriting.
+            }
+        }
+        guard allowed else { throw StudySync.Failure.duplicate }
+        let copy = note.withID(StudySync.identifier(UUID().uuidString))
+        file = try move(file, to: base.appendingPathExtension(copy.id).appendingPathExtension("pending"))
+        try await copy.save(using: client, allowDuplicates: true)
+    }
+
+    /// Acknowledges local storage promptly even if a request hangs. The actor
+    /// continues delivery. If the app exits, the next flush uses the same file.
+    func submit(_ note: StudyNote, account: String, using client: HttpSyncKvTransport) async throws -> Result {
+        try Task.checkCancellation()
+        let file = try persist(note, account: account)
+        guard active.insert(account).inserted else { return Result(uploaded: false, allowDuplicates: nil) }
+        return try await withCheckedThrowingContinuation { continuation in
+            waiting[file] = continuation
+            Task {
+                let timeout = Task {
+                    try await Task.sleep(for: initialWait)
+                    waiting.removeValue(forKey: file)?.resume(returning: Result(uploaded: false, allowDuplicates: nil))
+                }
+                _ = await deliver(file, note: note, account: account, client: client)
+                timeout.cancel()
+                active.remove(account)
+            }
+        }
+    }
+
+    // A confirmed, immediate duplicate can be reported to the caller. If the
+    // caller has already seen "queued", keep the card for an explicit retry.
+    private func deliver(_ original: URL, note: StudyNote, account: String, client: HttpSyncKvTransport) async -> Bool {
+        var file = original
+        var allowed: Bool?
+        var uploaded = false
+        defer {
+            waiting.removeValue(forKey: original)?.resume(returning: Result(uploaded: uploaded, allowDuplicates: allowed))
+        }
+        do {
+            let policy = try await StudySync.allowsDuplicates(using: client)
+            allowed = policy
+            try await upload(note, file: &file, account: account, client: client, allowed: policy)
+            try FileManager.default.removeItem(at: file)
+            uploaded = true
+        } catch StudySync.Failure.duplicate {
+            if let caller = waiting.removeValue(forKey: original) {
+                try? FileManager.default.removeItem(at: file)
+                caller.resume(throwing: StudySync.Failure.duplicate)
+            } else {
+                let base = file.deletingPathExtension()
+                _ = try? move(file, to: base.deletingPathExtension().appendingPathExtension("conflict"))
+            }
+        } catch let error as HttpSyncError where [400, 413, 422].contains(error.statusCode ?? 0) {
+            _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
+        } catch {
+            return false // Offline, auth or ambiguous receipt. Leave the complete file intact.
+        }
+        return true
+    }
+
+    @discardableResult
+    func flush(account: String, using client: HttpSyncKvTransport, retryHeld: Bool = false) async -> Status {
+        guard !account.isEmpty, active.insert(account).inserted else { return status(account: account) }
+        defer { active.remove(account) }
+        for file in files(account) where retryHeld || file.pathExtension == "pending" {
+            if Task.isCancelled { break }
+            guard let note = try? read(file) else {
+                _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
+                continue
+            }
+            if !(await deliver(file, note: note, account: account, client: client)) { break }
+        }
+        return status(account: account)
     }
 }
 #endif
