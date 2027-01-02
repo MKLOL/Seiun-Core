@@ -141,7 +141,7 @@ public final class GameStudyQueue {
             write(file, false, card.payload());
             if (held == null) return Result.QUEUED;
             try {
-                boolean saved = card.send(session.verifiedToken(), bytes -> write(file, true, bytes));
+                boolean saved = card.send(session.verifiedToken(), bytes -> write(file, true, bytes), false);
                 if (!file.delete() && file.exists()) return Result.QUEUED;
                 return saved ? Result.SAVED : Result.DUPLICATE;
             } catch (Exception offline) {
@@ -160,15 +160,16 @@ public final class GameStudyQueue {
             File[] files = entries();
             Arrays.sort(files);
             for (File file : files) {
-                if (!file.getName().endsWith(".pending") &&
-                        !(retryConflicts && file.getName().endsWith(".conflict"))) continue;
+                boolean retryConflict = retryConflicts && file.getName().endsWith(".conflict");
+                if (!file.getName().endsWith(".pending") && !retryConflict) continue;
                 StudyNote note;
                 try { note = read(file); }
                 catch (Exception damaged) { mark(file, ".failed"); continue; }
                 File pending = mark(file, ".pending");
                 boolean saved;
-                try { saved = note.send(session.verifiedToken(), bytes -> write(pending, true, bytes)); }
-                catch (StudyNote.Rejected invalid) { mark(pending, ".failed"); continue; }
+                try {
+                    saved = note.send(session.verifiedToken(), bytes -> write(pending, true, bytes), retryConflict);
+                } catch (StudyNote.Rejected invalid) { mark(pending, ".failed"); continue; }
                 catch (Exception offline) { break; }
                 if (saved) {
                     if (!pending.delete() && pending.exists()) break;
