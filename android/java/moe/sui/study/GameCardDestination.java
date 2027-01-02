@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package moe.sui.study;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.TextView;
+
+import moe.sui.anki.StudyNote;
+
+/** Local, per-login card destination shared by the two Android game readers. */
+public final class GameCardDestination extends RadioGroup {
+    public interface Login { String credential(Context app); }
+    public interface Token { String read(Context app); }
+    public interface Result { void resolved(boolean bookSync, String error); }
+
+    private static final String[] MODES = {"auto", "anki", "bookSync"};
+    private static final String[] LABELS = {"Automatic (account default)", "AnkiDroid", "Book Sync"};
+    private final Login login;
+    private final RadioButton[] options = new RadioButton[MODES.length];
+    private final TextView title;
+    private String account;
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("reader_card_destination", Context.MODE_PRIVATE);
+    }
+
+    public GameCardDestination(Context context, Login login, int textColor, boolean saveImmediately) {
+        super(context);
+        this.login = login;
+        setOrientation(VERTICAL);
+        title = new TextView(context);
+        title.setTextColor(textColor);
+        title.setTextSize(16);
+        title.setPadding(0, Math.round(12 * getResources().getDisplayMetrics().density), 0, 0);
+        addView(title);
+        for (int i = 0; i < options.length; ++i) {
+            RadioButton option = new RadioButton(context);
+            option.setId(View.generateViewId());
+            option.setText(LABELS[i]);
+            option.setTextColor(textColor);
+            option.setMinHeight(Math.round(44 * getResources().getDisplayMetrics().density));
+            options[i] = option;
+            addView(option);
+        }
+        refresh();
+        if (saveImmediately) setOnCheckedChangeListener((group, id) -> save());
+    }
+
+    private void refresh() {
+        String current = login.credential(getContext());
+        if (current.equals(account)) return;
+        account = current;
+        title.setText(current.isEmpty() ? "Cards go to AnkiDroid. Connect Book Sync for more options."
+                : "Save cards to");
+        String choice = prefs(getContext()).getString(account, MODES[0]);
+        int selected = 0;
+        for (int i = 0; i < options.length; ++i) {
+            options[i].setVisibility(account.isEmpty() ? GONE : VISIBLE);
+            if (MODES[i].equals(choice)) selected = i;
+        }
+        check(options[selected].getId());
+    }
+
+    @Override protected void onVisibilityChanged(View changed, int visibility) {
+        super.onVisibilityChanged(changed, visibility);
+        if (login != null && visibility == VISIBLE) refresh();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) refresh();
+    }
+
+    public void save() {
+        if (!account.equals(login.credential(getContext()))) { refresh(); return; }
+        if (account.isEmpty()) return;
+        for (int i = 0; i < options.length; ++i) {
+            if (options[i].isChecked()) prefs(getContext()).edit().putString(account, MODES[i]).apply();
+        }
+    }
+
+    /** Called after pinning the requested frame. Never block the UI on token decryption or HTTP. */
+    public static void resolve(Context context, String account, Login login, Token token, Result result) {
+        Context app = context.getApplicationContext();
+        if (!account.equals(login.credential(app))) {
+            result.resolved(false, "Book Sync changed. Reopen this line and retry.");
+            return;
+        }
+        String mode = prefs(app).getString(account, MODES[0]);
+        if (account.isEmpty() || MODES[1].equals(mode) || MODES[2].equals(mode)) {
+            result.resolved(!account.isEmpty() && MODES[2].equals(mode), null);
+            return;
+        }
+        Handler main = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            try {
+                boolean bookSync = StudyNote.defaultBookSync(token.read(app));
+                main.post(() -> {
+                    if (!account.equals(login.credential(app)) || !mode.equals(prefs(app).getString(account, MODES[0]))) {
+                        result.resolved(false, "Card destination changed. Reopen this line and retry.");
+                    } else {
+                        result.resolved(bookSync, null);
+                    }
+                });
+            } catch (Exception failed) {
+                main.post(() -> result.resolved(false, "Could not verify Book Sync. Retry or select a card destination in settings."));
+            }
+        }, "StudyDestination").start();
+    }
+}

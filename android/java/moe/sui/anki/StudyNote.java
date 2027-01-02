@@ -27,7 +27,7 @@ import java.util.UUID;
 
 /** One Book Sync record owns the fields and all media. Shared by the handheld and Mac readers. */
 public final class StudyNote {
-    private static final String API = "https://seiun.moe/api/book_sync/v1/kv/study/v1/";
+    private static final String API = "https://seiun.moe/api/book_sync/v1/";
     public static final int MAX = 16 * 1024 * 1024;
     private static final String RETRY = "Could not verify the Book Sync card. Check your connection and retry.";
     private static final String TOO_LARGE = "This card is too large for Book Sync.";
@@ -113,10 +113,40 @@ public final class StudyNote {
     }
 
     private static HttpURLConnection open(String token, String method, String path) throws IOException {
+        return request(token, method, "kv/study/v1/" + path);
+    }
+
+    private static HttpURLConnection request(String token, String method, String path) throws IOException {
+        if (token == null || token.length() > 1024 || !token.matches("[!-~]+")) throw new IOException(SIGN_IN);
         Map<String,String> headers = new HashMap<>();
         headers.put("Authorization", "Bearer " + token);
         headers.put("Accept-Encoding", "identity");
         return BookSyncHttp.open(new URL(API + path), method, headers, 12000, 30000);
+    }
+
+    /**
+     * Resolve the default for a signed-in game reader on its worker thread.
+     * Never guess from an alias, a token or the local profile. Failed verification
+     * leaves the destination unresolved, so callers can offer an explicit choice.
+     */
+    public static boolean defaultBookSync(String token) throws IOException, JSONException {
+        HttpURLConnection c = request(token, "GET", "me");
+        try {
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("Cache-Control", "no-store");
+            int status = c.getResponseCode();
+            if (status != 200) throw failure(status);
+            try (InputStream input = c.getInputStream()) {
+                String body = new String(BookSyncHttp.readLimited(input, 16384), StandardCharsets.UTF_8);
+                Object value = new JSONObject(body).opt("username");
+                if (!(value instanceof String)) throw new IOException(SIGN_IN);
+                String name = (String)value;
+                if (name.trim().isEmpty() || name.length() > 256) throw new IOException(SIGN_IN);
+                for (int i = 0; i < name.length(); ++i)
+                    if (Character.isISOControl(name.charAt(i))) throw new IOException(SIGN_IN);
+                return "dragos".equals(name);
+            }
+        } finally { c.disconnect(); }
     }
 
     private static IOException failure(int status) {
@@ -188,7 +218,7 @@ public final class StudyNote {
      * Retrying this same instance reuses the chosen ID, including a permitted second copy.
      */
     public synchronized boolean send(String token) throws IOException, JSONException {
-        if (token == null || token.length() > 1024 || !token.matches("[!-~]+")) throw new IOException(SIGN_IN);
+        if (token == null) throw new IOException(SIGN_IN);
         if (id.equals(expressionId)) {
             // Resolve an uncertain first write at its original key before considering a second copy.
             if (pendingEtag != null) return create(token);
