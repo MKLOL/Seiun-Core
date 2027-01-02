@@ -44,4 +44,6 @@ python3 book_sync.py "$PACK" --library "$LIBRARY" --publish
 python3 importer/verify.py "$PACK" "$EXPORT" --library "$LIBRARY"
 ```
 
+If the temporary pack was cleaned up, run `python3 book_sync.py "$PREVIOUS_PACK" --library "$LIBRARY" --restore-baseline` to download the verified media and index to a new private directory. This only reads the account. It does not create a second Anki backup.
+
 For additions only, reuse the earlier pack or pass `--baseline "$PREVIOUS_PACK"` to the packer. Add `--extend` to both upload commands. Existing IDs, content, schedules, media and deck options must match. If the source changed an existing card, reconcile before importing. Keep all derived material private.

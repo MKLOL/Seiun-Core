@@ -108,6 +108,35 @@ def check_additions(previous,latest):
             raise ValueError('Existing media or styles changed. Repack with the original --baseline.')
     if not set(previous['offline']).issubset(latest['offline']):raise ValueError('Offline media would be removed')
 
+def restore_baseline(client,root):
+    """Rebuild only the inputs to --baseline on a new Mac, without changing the library."""
+    from functools import lru_cache
+    manifest=client.get(PREFIX+'manifest')
+    if not manifest:raise ValueError('No existing import')
+    root.mkdir(mode=0o700)
+    data=root/'data'
+    data.mkdir(mode=0o700)
+    @lru_cache(maxsize=8)
+    def chunk(name):
+        if not re.fullmatch('[a-f0-9]{64}',name):raise ValueError('Invalid chunk')
+        file=data/name
+        raw=file.read_bytes() if file.exists() else client.get(PREFIX+'data/'+name)
+        if not raw or digest(raw)!=name:raise ValueError('Invalid baseline chunk')
+        if not file.exists():file.write_bytes(raw)
+        return raw
+    doc=load_snapshot(manifest,chunk)
+    index={}
+    for _,parts in doc['media'].values():
+        h=hashlib.sha256()
+        for name,start,size in parts:
+            raw=chunk(name)
+            if min(start,size)<0 or start+size>len(raw):raise ValueError('Invalid media offset')
+            h.update(raw[start:start+size])
+        index[h.hexdigest()]=parts
+    if client.get(PREFIX+'manifest')!=manifest:raise ValueError('Library changed during download')
+    (root/'optimized-index.json').write_text(json.dumps(index))
+    (root/'manifest').write_bytes(manifest)
+
 def extension(client,new,root):
     """Allow a later snapshot only as an additive import, never a reset."""
     raw=client.get(PREFIX+'manifest')
@@ -163,7 +192,10 @@ if __name__=='__main__':
     ap.add_argument('--token',type=Path,default=Path.home()/'.hoshi-token')
     ap.add_argument('--publish',action='store_true')
     ap.add_argument('--extend',action='store_true')
+    ap.add_argument('--restore-baseline',action='store_true',help='Read only. Recover the previous pack for --baseline into a new folder.')
     args=ap.parse_args()
+    if args.restore_baseline and (args.publish or args.extend):ap.error('Restore must be run separately')
     client=Client(args.token)
     if client.account!=args.library.read_text().strip():raise RuntimeError('Wrong account')
-    publish(client,args.pack,not args.publish,extend=args.extend)
+    if args.restore_baseline:restore_baseline(client,args.pack)
+    else:publish(client,args.pack,not args.publish,extend=args.extend)

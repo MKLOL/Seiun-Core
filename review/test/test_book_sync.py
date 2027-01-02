@@ -92,6 +92,21 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(latest['media']['one.bin'], old['media']['one.bin'])
         self.assertEqual(len(latest['cards']), 2)
 
+    def test_rebuild_baseline_after_cleaning_private_files(self):
+        from book_sync import restore_baseline
+        self.build(self.published)
+        publish(self.server, self.published, False)
+        original = dict(self.server.files)
+        recovered = self.root / 'baseline'
+        restore_baseline(self.server, recovered)
+        self.assertEqual(original, self.server.files)
+        with self.assertRaises(FileExistsError):
+            restore_baseline(self.server, recovered)
+        self.add()
+        self.build(self.root / 'next', recovered)
+        publish(self.server, self.root / 'next', False, extend=True)
+        self.assertEqual(len(self.server.snapshot()['cards']), 2)
+
     def test_in_place_pack_pins_default_model(self):
         self.build(self.published, fitted=False)
         publish(self.server, self.published, False)
