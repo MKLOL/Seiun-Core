@@ -140,11 +140,16 @@ export function front(card,prefs){
 }
 export function cardView(api){
  const urls=new Set()
- let audio,generation=0
+ let audio,generation=0,playback=0
+ function pause(){
+    playback++
+    audio?.pause()
+    globalThis.speechSynthesis?.cancel()
+ }
  function stop(){
     generation++
-    if(audio){audio.pause();audio.removeAttribute('src');audio=null}
-    globalThis.speechSynthesis?.cancel()
+    pause()
+    if(audio){audio.removeAttribute('src');audio=null}
     for(const url of urls)URL.revokeObjectURL(url)
     urls.clear()
  }
@@ -215,17 +220,16 @@ export function cardView(api){
        button.setAttribute('aria-label',file?'Play recording '+number:'Speak reading')
        let src
        const play=async()=>{
-         if(!active())return
-         if(audio)audio.pause()
-         globalThis.speechSynthesis?.cancel()
+         if(!active()||document.hidden)return
+         pause()
+         const request=playback
          if(reading){
             const speech=new SpeechSynthesisUtterance(reading)
             speech.lang=locale.replace('_','-')
             speechSynthesis.speak(speech)
          }else{
            src=src||await resolve(file)
-           if(!active()||!src)return
-           if(audio)audio.pause()
+           if(!active()||!src||request!==playback||document.hidden)return
            audio=new Audio(src)
            await audio.play()
          }
@@ -248,5 +252,5 @@ export function cardView(api){
       catch{if(active())img.replaceWith(el('span','muted','Image unavailable offline'))}
    }))
  }
- return {render,stop,pause(){audio?.pause();globalThis.speechSynthesis?.cancel()}}
+ return {render,stop,pause}
 }

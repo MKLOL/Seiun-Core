@@ -39,7 +39,13 @@ async function sha(data){
 }
 async function each(entries,fn,workers=4){
  const iterator=entries.values()
- await Promise.all(Array.from({length:workers},async()=>{for(const e of iterator)await fn(e)}))
+ // Keep the delivery lock until all in-flight writes settle, even when one fails.
+ let failure
+ await Promise.all(Array.from({length:workers},async()=>{
+   try{for(const e of iterator){if(failure)return;await fn(e)}}
+   catch(error){failure??=error||Error('Sync interrupted')}
+ }))
+ if(failure)throw failure
 }
 export async function connect(transport=request){
  const account=await transport('identity')

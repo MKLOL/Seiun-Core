@@ -137,6 +137,27 @@ class IncrementalTests(unittest.TestCase):
                 check_additions(old, latest)
 
 
+class ReviewEventTests(unittest.TestCase):
+    def test_immutable_event_replay_and_mutable_setting(self):
+        from urllib.error import HTTPError
+        from book_sync import Client
+        client = Client.__new__(Client)
+        client.token = 'fixture'
+        key = PREFIX+'events/'+'a'*36
+        for status in (409,412):
+            with patch('urllib.request.build_opener') as opener:
+                opener.return_value.open.side_effect = HTTPError('fixture',status,'Conflict',None,None)
+                with patch.object(client, 'get', return_value=b'first'):
+                    client.put(key,b'first')
+                    with self.assertRaises(HTTPError):
+                        client.put(key,b'second')
+                for call in opener.return_value.open.call_args_list:
+                    self.assertEqual(call.args[0].get_header('If-none-match'),'*')
+                with self.assertRaises(HTTPError):
+                    client.put(PREFIX+'duplicates',b'true')
+                self.assertIsNone(opener.return_value.open.call_args.args[0].get_header('If-none-match'))
+
+
 class OfflineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

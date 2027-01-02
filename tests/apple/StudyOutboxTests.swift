@@ -5,9 +5,12 @@ import XCTest
 @testable import SuiStudy
 
 private actor JournalServer: HttpSyncKvTransport {
-    enum Mode { case offline, online, loseReply, falseReceipt, reject, stalled }
+    enum Mode { case offline, online, loseReply, falseReceipt, reject, stalled, rejectRead }
     var mode: Mode = .offline
+    var paused: Bool { stalled != nil }
     var duplicates = false
+    var rejection = 413
+    func reject(_ code: Int) { mode = .reject; rejection = code }
     var imported: [String] = []
     var notes: [String: Data] = [:]
     var puts: [String] = []
@@ -22,6 +25,7 @@ private actor JournalServer: HttpSyncKvTransport {
     }
 
     func get(key: String) async throws -> HttpSyncKvFetched? {
+        if mode == .rejectRead { throw HttpSyncError("Bad query", statusCode: 400) }
         if mode == .offline { throw URLError(.notConnectedToInternet) }
         if mode == .stalled { await withCheckedContinuation { stalled = $0 } }
         let value: Data?
@@ -36,7 +40,7 @@ private actor JournalServer: HttpSyncKvTransport {
     func put(key: String, contentType: String, body: Data, condition: HttpSyncKvWriteCondition) async throws -> HttpSyncKvWriteResponse {
         XCTAssertEqual(condition, .absent)
         puts.append(key)
-        if mode == .reject { throw HttpSyncError("Too large", statusCode: 413) }
+        if mode == .reject { throw HttpSyncError("Rejected", statusCode: rejection) }
         if notes[key] != nil { throw HttpSyncError("Existing", statusCode: 412) }
         if mode != .falseReceipt { notes[key] = body }
         if mode == .loseReply { throw URLError(.networkConnectionLost) }
@@ -131,6 +135,85 @@ final class StudyOutboxTests: XCTestCase {
         let stored = await client.notes
         XCTAssertEqual(done, .init())
         XCTAssertEqual(stored.count, 2)
+    }
+
+    func testDisconnectDuringPolicyReadStopsNewWritesAndPreservesBatch() async throws {
+        let queue = StudyOutbox(directory: root()), client = JournalServer()
+        actor Session {
+            var current = true
+            func disconnect() { current = false }
+        }
+        let session = Session()
+        _ = try await queue.submit(note(), account: "a", using: client)
+        _ = try await queue.submit(note("山", created: 2), account: "a", using: client)
+        await client.configure(.stalled)
+        let draining = Task {
+            await queue.flush(account: "a", using: client, isCurrent: { await session.current })
+        }
+        for _ in 0..<100 {
+            if await client.paused { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let paused = await client.paused
+        XCTAssertTrue(paused)
+        await session.disconnect()
+        await client.configure(.online)
+        let held = await draining.value
+        XCTAssertEqual(held.pending, 2)
+        let writes = await client.puts
+        XCTAssertEqual(writes, [])
+        let done = await queue.flush(account: "a", using: client)
+        XCTAssertEqual(done, .init())
+        let stored = await client.notes
+        XCTAssertEqual(stored.count, 2)
+    }
+
+    @MainActor func testReviewBridgeRejectsUnverifiedEventAndConfirmsOnlyExactReplay() async throws {
+        let client = JournalServer()
+        let id = UUID().uuidString.lowercased()
+        func write(_ rating: Int) async throws {
+            let body = #"{"v":1,"id":"\#(id)","type":"rate","rating":\#(rating)}"#
+            _ = try await StudySync.request(op: "put", key: StudySync.events + id,
+                                            value: body, account: "a", client: client)
+        }
+        await client.configure(.falseReceipt)
+        do { try await write(1); XCTFail("Unverified event was accepted") } catch is HttpSyncError {}
+        await client.configure(.online)
+        try await write(1)
+        try await write(1)
+        do { try await write(2); XCTFail("Conflicting review was accepted") } catch is HttpSyncError {}
+    }
+
+    func testDefiniteWriteRejectionReturnsRetryOwnershipToCaller() async throws {
+        let queue = StudyOutbox(directory: root()), client = JournalServer()
+        for code in [400, 413, 422] {
+            await client.reject(code)
+            do {
+                _ = try await queue.submit(note(), account: "a", using: client)
+                XCTFail("Rejected card reported as queued")
+            } catch StudySync.Failure.rejected(let actual) { XCTAssertEqual(actual, code) }
+            let remaining = await queue.status(account: "a")
+            XCTAssertEqual(remaining, .init())
+        }
+        await client.configure(.online)
+        let retry = try await queue.submit(note(), account: "a", using: client)
+        XCTAssertTrue(retry.uploaded)
+        let stored = await client.notes
+        XCTAssertEqual(stored.count, 1)
+    }
+
+    func testRejectedPolicyReadIsNotARejectedWrite() async throws {
+        let queue = StudyOutbox(directory: root()), client = JournalServer()
+        await client.configure(.rejectRead)
+        let result = try await queue.submit(note(), account: "a", using: client)
+        XCTAssertFalse(result.uploaded)
+        let status = await queue.status(account: "a")
+        XCTAssertEqual(status.pending, 1)
+        await client.configure(.online)
+        let done = await queue.flush(account: "a", using: client)
+        XCTAssertEqual(done, .init())
+        let writes = await client.puts
+        XCTAssertEqual(writes.count, 1)
     }
 
     func testUnverifiedResponseAndRejectedBodyCannotDisappear() async throws {

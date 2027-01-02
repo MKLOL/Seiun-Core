@@ -30,6 +30,8 @@ class Client:
         req=urllib.request.Request(API+path,data,headers={'Authorization':'Bearer '+self.token,
             'Content-Type':'application/octet-stream' if path.startswith('kv/'+PREFIX+'data/') else 'application/json',
             'Accept-Encoding':'identity'},method='GET' if data is None else 'PUT')
+        if data is not None and re.fullmatch('kv/'+EVENT,path):
+            req.add_header('If-None-Match','*')
         for attempt in range(attempts):
             try:
                 with urllib.request.build_opener(NoRedirect()).open(req,timeout=timeout) as r:
@@ -49,7 +51,11 @@ class Client:
 
     def put(self,key,value):
         if not re.fullmatch(READ,key):raise ValueError('Invalid key')
-        receipt=json.loads(self.fetch('kv/'+key,value))
+        try:
+            receipt=json.loads(self.fetch('kv/'+key,value))
+        except urllib.error.HTTPError as error:
+            if error.code in (409,412) and re.fullmatch(EVENT,key) and self.get(key)==value:return
+            raise
         if receipt.get('etag')!='sha256:'+digest(value) or receipt.get('size')!=len(value) or receipt.get('key')!=key:
             raise ValueError('Unverified upload')
 

@@ -6,7 +6,7 @@ import CryptoKit
 /// Native Book Sync protocol for the shared reviewer and for mining. The caller
 /// supplies a scoped transport and an opaque account hash. Credentials stay native.
 nonisolated enum StudySync {
-    enum Failure: Error { case disallowed, tooLarge, duplicate }
+    enum Failure: Error { case disallowed, tooLarge, duplicate, rejected(Int) }
     static let notes = "study/v1/notes/"
     static let events = "study/v1/events/"
     static let duplicates = "study/v1/duplicates"
@@ -84,7 +84,13 @@ nonisolated enum StudySync {
             }
             let data = Data(value.utf8)
             do {
-                _ = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
+                let receipt = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
+                let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                if receipt.key != key || receipt.etag != "sha256:" + hash {
+                    guard try await client.getBounded(key: key, maxBytes: 8192)?.body == data else {
+                        throw HttpSyncError("Could not confirm the saved review.")
+                    }
+                }
             } catch let error as HttpSyncError where error.statusCode == 409 || error.statusCode == 412 {
                 guard try await client.getBounded(key: key, maxBytes: 8192)?.body == data else { throw error }
             }
@@ -123,7 +129,8 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
                   word: word, reading: reading, meaning: meaning, sentence: sentence, fields: fields, media: media)
     }
 
-    @concurrent func save(using client: HttpSyncKvTransport, allowDuplicates: Bool = false) async throws {
+    @concurrent func save(using client: HttpSyncKvTransport, allowDuplicates: Bool = false,
+                          isCurrent: @escaping @Sendable () async -> Bool = { true }) async throws {
         let data = try JSONEncoder().encode(self)
         guard data.count <= 4 << 20 else { throw StudySync.Failure.tooLarge }
         let canonical = StudySync.identifier(word)
@@ -131,15 +138,14 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
               id == canonical || allowDuplicates else { throw StudySync.Failure.disallowed }
         let key = StudySync.notes + id
         try Task.checkCancellation()
+        guard await isCurrent() else { throw CancellationError() }
+        let receipt: HttpSyncKvWriteResponse
         do {
-            let receipt = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            if receipt.key != key || receipt.etag != "sha256:" + digest {
-                guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20),
-                      try JSONDecoder().decode(StudyNote.self, from: stored.body) == self else {
-                    throw HttpSyncError("Could not confirm the saved card.")
-                }
-            }
+            receipt = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
+        } catch let error as HttpSyncError where [400, 413, 422].contains(error.statusCode ?? 0) {
+            // Only a refusal of the write itself is definitive. A failed policy
+            // or receipt read must leave the original journal entry intact.
+            throw StudySync.Failure.rejected(error.statusCode ?? 400)
         } catch let error as HttpSyncError where error.statusCode == 412 || error.statusCode == 409 {
             // Only an identical note, including every attachment, confirms a lost reply.
             guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20) else { throw error }
@@ -148,7 +154,14 @@ nonisolated struct StudyNote: Codable, Equatable, Sendable {
             // once, for a collision on the canonical key with duplicates enabled.
             guard allowDuplicates, id == canonical else { throw StudySync.Failure.duplicate }
             let copy = withID(StudySync.identifier(UUID().uuidString))
-            try await copy.save(using: client, allowDuplicates: true)
+            return try await copy.save(using: client, allowDuplicates: true, isCurrent: isCurrent)
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if receipt.key != key || receipt.etag != "sha256:" + digest {
+            guard let stored = try await client.getBounded(key: key, maxBytes: 16 << 20),
+                  try JSONDecoder().decode(StudyNote.self, from: stored.body) == self else {
+                throw HttpSyncError("Could not confirm the saved card.")
+            }
         }
     }
 }
@@ -245,7 +258,8 @@ actor StudyOutbox {
     }
 
     private func upload(_ note: StudyNote, file: inout URL, account: String,
-                        client: HttpSyncKvTransport, allowed: Bool) async throws {
+                        client: HttpSyncKvTransport, allowed: Bool,
+                        isCurrent: @escaping @Sendable () async -> Bool) async throws {
         let stem = file.deletingPathExtension()
         let attempted = stem.pathExtension
         if !attempted.isEmpty {
@@ -257,7 +271,7 @@ actor StudyOutbox {
             }
             if attempted != note.id {
                 guard allowed else { throw StudySync.Failure.duplicate }
-                try await note.withID(attempted).save(using: client, allowDuplicates: true)
+                try await note.withID(attempted).save(using: client, allowDuplicates: true, isCurrent: isCurrent)
                 return
             }
         }
@@ -266,7 +280,7 @@ actor StudyOutbox {
         if try await !imported(account, client).contains(note.id) {
             file = try move(file, to: base.appendingPathExtension(note.id).appendingPathExtension("pending"))
             do {
-                try await note.save(using: client)
+                try await note.save(using: client, isCurrent: isCurrent)
                 return
             } catch StudySync.Failure.duplicate {
                 // Another device owns this word. Resolve it without overwriting.
@@ -275,12 +289,13 @@ actor StudyOutbox {
         guard allowed else { throw StudySync.Failure.duplicate }
         let copy = note.withID(StudySync.identifier(UUID().uuidString))
         file = try move(file, to: base.appendingPathExtension(copy.id).appendingPathExtension("pending"))
-        try await copy.save(using: client, allowDuplicates: true)
+        try await copy.save(using: client, allowDuplicates: true, isCurrent: isCurrent)
     }
 
     /// Acknowledges local storage promptly even if a request hangs. The actor
     /// continues delivery. If the app exits, the next flush uses the same file.
-    func submit(_ note: StudyNote, account: String, using client: HttpSyncKvTransport) async throws -> Result {
+    func submit(_ note: StudyNote, account: String, using client: HttpSyncKvTransport,
+                isCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> Result {
         try Task.checkCancellation()
         let file = try persist(note, account: account)
         guard active.insert(account).inserted else { return Result(uploaded: false, allowDuplicates: nil) }
@@ -291,7 +306,7 @@ actor StudyOutbox {
                     try await Task.sleep(for: initialWait)
                     waiting.removeValue(forKey: file)?.resume(returning: Result(uploaded: false, allowDuplicates: nil))
                 }
-                _ = await deliver(file, note: note, account: account, client: client)
+                _ = await deliver(file, note: note, account: account, client: client, isCurrent: isCurrent)
                 timeout.cancel()
                 active.remove(account)
             }
@@ -300,7 +315,8 @@ actor StudyOutbox {
 
     // A confirmed, immediate duplicate can be reported to the caller. If the
     // caller has already seen "queued", keep the card for an explicit retry.
-    private func deliver(_ original: URL, note: StudyNote, account: String, client: HttpSyncKvTransport) async -> Bool {
+    private func deliver(_ original: URL, note: StudyNote, account: String, client: HttpSyncKvTransport,
+                         isCurrent: @escaping @Sendable () async -> Bool) async -> Bool {
         var file = original
         var allowed: Bool?
         var uploaded = false
@@ -308,21 +324,28 @@ actor StudyOutbox {
             waiting.removeValue(forKey: original)?.resume(returning: Result(uploaded: uploaded, allowDuplicates: allowed))
         }
         do {
+            guard await isCurrent() else { return false }
             let policy = try await StudySync.allowsDuplicates(using: client)
+            guard await isCurrent() else { return false }
             allowed = policy
-            try await upload(note, file: &file, account: account, client: client, allowed: policy)
+            try await upload(note, file: &file, account: account, client: client, allowed: policy, isCurrent: isCurrent)
             try FileManager.default.removeItem(at: file)
             uploaded = true
         } catch StudySync.Failure.duplicate {
-            if let caller = waiting.removeValue(forKey: original) {
-                try? FileManager.default.removeItem(at: file)
-                caller.resume(throwing: StudySync.Failure.duplicate)
+            if waiting[original] != nil, (try? FileManager.default.removeItem(at: file)) != nil {
+                waiting.removeValue(forKey: original)?.resume(throwing: StudySync.Failure.duplicate)
             } else {
                 let base = file.deletingPathExtension()
                 _ = try? move(file, to: base.deletingPathExtension().appendingPathExtension("conflict"))
             }
-        } catch let error as HttpSyncError where [400, 413, 422].contains(error.statusCode ?? 0) {
-            _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
+        } catch StudySync.Failure.rejected(let code) {
+            // Return an immediate failure to Saved study only when this queue
+            // no longer owns the card. A late rejection needs a manual retry.
+            if waiting[original] != nil, (try? FileManager.default.removeItem(at: file)) != nil {
+                waiting.removeValue(forKey: original)?.resume(throwing: StudySync.Failure.rejected(code))
+            } else {
+                _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
+            }
         } catch {
             return false // Offline, auth or ambiguous receipt. Leave the complete file intact.
         }
@@ -330,7 +353,8 @@ actor StudyOutbox {
     }
 
     @discardableResult
-    func flush(account: String, using client: HttpSyncKvTransport, retryHeld: Bool = false) async -> Status {
+    func flush(account: String, using client: HttpSyncKvTransport, retryHeld: Bool = false,
+               isCurrent: @escaping @Sendable () async -> Bool = { true }) async -> Status {
         guard !account.isEmpty, active.insert(account).inserted else { return status(account: account) }
         defer { active.remove(account) }
         for file in files(account) where retryHeld || file.pathExtension == "pending" {
@@ -339,7 +363,7 @@ actor StudyOutbox {
                 _ = try? move(file, to: file.deletingPathExtension().appendingPathExtension("failed"))
                 continue
             }
-            if !(await deliver(file, note: note, account: account, client: client)) { break }
+            if !(await deliver(file, note: note, account: account, client: client, isCurrent: isCurrent)) { break }
         }
         return status(account: account)
     }

@@ -113,6 +113,53 @@ if(path){
    assert.equal(ratings().length,2)
  }
  assert.equal(await page.locator('#more').count(),0)
+ // Sync in Settings must show remote changes without invalidating a tap.
+ await tap('Settings')
+ files.set('duplicates',Buffer.from('false'))
+ const changed={v:1,id:crypto.randomUUID(),time:Date.now()+3600000,type:'settings',changes:{furigana:true,original:true}}
+ files.set('events/'+changed.id,Buffer.from(JSON.stringify(changed)))
+ await tap('Sync')
+ await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
+ assert.equal(await page.getByLabel('Allow duplicate cards').isChecked(),false)
+ assert.equal(await page.getByLabel('Show furigana').isChecked(),true)
+ assert.equal(await page.getByLabel('Show example sentence').isDisabled(),true)
+ await tap('Back')
+ // Use a two-card daily-limit deck. Yesterday's counters must expire before
+ // any network reply, even with the same tab still open and no connectivity.
+ const dayDoc={...doc,decks:[{...doc.decks[0],options:{newLimit:1,rollover:2}}],
+   cards:['2','3'].map(id=>({...doc.cards[0],id}))}
+ const daily=gzipSync(JSON.stringify(dayDoc))
+ files.set('data/'+hash(daily),daily)
+ files.set('manifest',Buffer.from(JSON.stringify({root:[hash(daily)],cards:2,v:1,fsrs:7,media:0})))
+ await tap('Sync')
+ await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
+ await tap('Study now');await tap('Show answer')
+ await page.getByRole('button',{name:'Back',exact:true}).focus()
+ await page.keyboard.press('Enter')
+ await page.getByText('To review',{exact:true}).waitFor()
+ assert.equal(ratings().length,2)
+ await tap('Study now');await tap('Show answer')
+ await page.locator('.g0').focus()
+ await page.keyboard.press('Enter')
+ await page.waitForFunction(()=>document.querySelector('.question')&&document.getElementById('notice').hidden)
+ assert.equal(ratings().length,3)
+ assert.equal(JSON.parse(ratings().at(-1)[1]).rating,1)
+ await tap('Show answer');await page.keyboard.press('4')
+ await page.getByText('Daily limit reached').waitFor()
+ await page.waitForFunction(()=>document.getElementById('notice').hidden)
+ online=false
+ await page.evaluate(()=>{const next=Date.now()+86400000;Date.now=()=>next;window.dispatchEvent(new Event('focus'))})
+ await page.getByRole('button',{name:'Study now',exact:true}).waitFor()
+ await page.getByText('Offline · Reviews are saved on this device').waitFor()
+ await tap('Back');await tap('Browse')
+ online=true
+ const search=page.getByRole('searchbox')
+ await search.fill('近い')
+ await search.evaluate(el=>{el.setSelectionRange(0,1);window.dispatchEvent(new Event('online'))})
+ await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
+ assert.deepEqual(await search.evaluate(el=>[document.activeElement===el,el.selectionStart,el.selectionEnd]),[true,0,1])
+ files.set('manifest',Buffer.from(JSON.stringify({root:[hash(root)],cards:1,v:1,fsrs:7,media:0})))
+ console.log('Settings refresh, focused keyboard grades, and offline day rollover passed.')
  // Use a native bridge with a fresh, synthetic deck. Opening/dismissing a
  // report must never grade a card or include the menu in the screenshot.
  await page.setViewportSize({width:320,height:640})
@@ -197,5 +244,27 @@ const result=await preview.evaluate(async()=>{
 assert.deepEqual(result,{prompts:['moon','The moon is out.','moon','The moon is out.'],original:'月',
    gloss:'moon; month',details:2,unmatched:2,translation:'Moon.',notes:true})
 console.log('Recall direction, vocabulary, original fronts and complete dictionary details passed.')
+const played=await preview.evaluate(async()=>{
+ const calls=[],resolvers={}
+ window.Audio=class {constructor(src){this.src=src}play(){calls.push(this.src)}pause(){}removeAttribute(){}}
+ const view=ui.cardView({media:(_,file)=>new Promise(ok=>{resolvers[file]=()=>ok(new Blob(['test']))})})
+ const target=document.createElement('section')
+ const render=()=>view.render({word:'月',back:'[sound:a.mp3] [sound:b.mp3]'},{autoplay:true},true,target)
+ const tick=()=>new Promise(resolve=>setTimeout(resolve,0))
+ await render()
+ target.querySelectorAll('.sound')[1].click()
+ resolvers['b.mp3']();await tick()
+ const afterTap=calls.length
+ resolvers['a.mp3']();await tick()
+ const afterSlowAutoplay=calls.length
+ target.replaceChildren()
+ await render()
+ view.pause()
+ resolvers['a.mp3']();await tick()
+ view.stop()
+ return [afterTap,afterSlowAutoplay,calls.length]
+})
+assert.deepEqual(played,[1,1,1])
+console.log('Delayed autoplay cannot override the latest tap or resume from background.')
 assert.deepEqual(errors,[])
 }finally{await browser.close()}

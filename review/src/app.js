@@ -1,11 +1,11 @@
 import {connect,request} from './store.js'
-import {day,reconstruct,queue,nextReview,event,undoable} from './engine.js'
+import {reconstruct,queue,nextReview,event,undoable} from './engine.js'
 import {el,cardView} from './cards.js'
 const $=id=>document.getElementById(id)
 const main=$('main'),bar=$('buttons'),notice=$('notice'),sync=$('sync')
 let api,view,session,model,deckId,showing,flipped=false,locked=false,browsing=false,mode='home',syncing,dirty=false
 let revision=0,saving,undoId,query='',fontLoaded=false
-let mediaStatus=''
+let mediaStatus='',refreshBrowse
 function mediaMessage(message){
  mediaStatus=message
  const status=$('offline')
@@ -26,6 +26,7 @@ const button=(label,click,cls='')=>{
 const announce=text=>{notice.textContent=text;notice.hidden=!text}
 function screen(name,title,previous){
  mode=name
+ refreshBrowse=null
  main.replaceChildren()
  bar.replaceChildren()
  main.scrollTop=0
@@ -139,7 +140,7 @@ async function save(e){
    saving=api.record(e)
    await saving
    revision++
-   if(e.type==='undo'||model.day!==day(Date.now()))update(await api.snapshot())
+   if(e.type==='undo'||model.expired())update(await api.snapshot())
    else model.apply(e)
    undoId=e.type==='settings'?undoId:e.type==='undo'?null:e.id
    announce('Saved on this device · Syncing…')
@@ -194,27 +195,32 @@ function browse(){
  search.placeholder='Search words, meanings or sentences'
  search.value=query
  const results=el('section','results')
- const draw=()=>{
+ const draw=(limit=75)=>{
    query=search.value
    const q=query.toLowerCase().trim()
    const matches=[...model.cards.values()].filter(c=>(!deckId||c.deckId===deckId)&&(!q||[c.word,c.reading,c.meaning,c.sentence,c.source].some(s=>s?.toLowerCase().includes(q))))
    results.replaceChildren(el('p','muted',matches.length.toLocaleString()+(matches.length===1?' match':' matches')))
    let offset=0
-   function page(){
-     for(const c of matches.slice(offset,offset+75)){
+   function page(count=75){
+     for(const c of matches.slice(offset,offset+count)){
         const b=button('',()=>study(c,true,true),'line item')
         b.append(el('span','',c.word),el('small','',c.suspended?'Suspended':!c.state?'New':new Date(c.due).toLocaleDateString()))
         results.append(b)
      }
-     offset+=75
+     offset+=count
      if(offset<matches.length){
        const more=button('Show more',()=>{more.remove();page()},'text')
        results.append(more)
      }
    }
-   page()
+   page(limit)
  }
- search.oninput=draw
+ search.oninput=()=>draw()
+ refreshBrowse=()=>{
+    const scroll=main.scrollTop
+    draw(Math.max(75,results.querySelectorAll('.item').length))
+    main.scrollTop=scroll
+ }
  main.append(search,results)
  draw()
 }
@@ -226,7 +232,7 @@ function settings(){
  for(const [k,title] of [['furigana','Show furigana'],['example','Show example sentence'],['original','Use original imported front'],['autoplay','Play recording on answer']]){
    const row=el('label','line')
    const input=el('input')
-   input.type='checkbox';input.checked=model.prefs[k]
+   input.type='checkbox';input.dataset.preference=k;input.checked=model.prefs[k]
    input.disabled=model.prefs.original&&k==='example'
    input.onchange=async()=>{
       const value=input.checked
@@ -238,13 +244,14 @@ function settings(){
  }
  const duplicateRow=el('label','line')
  const duplicate=el('input')
- duplicate.type='checkbox'
+ duplicate.type='checkbox';duplicate.id='duplicates'
  duplicate.checked=session.duplicates
  duplicate.onchange=async()=>{
     const enabled=duplicate.checked
     duplicate.disabled=true
     try{
        await api.setDuplicates(enabled)
+       revision++
        session.duplicates=enabled
        announce('Saved to Book Sync')
     }catch{
@@ -263,7 +270,15 @@ function settings(){
 function refreshScreen(){
  if(mode==='home'||mode==='loading')home()
  else if(mode==='overview')overview(deckId)
- else if(mode==='browse')browse()
+ else if(mode==='browse')refreshBrowse()
+ else if(mode==='settings'){
+    for(const input of main.querySelectorAll('[data-preference]')){
+       const name=input.dataset.preference
+       input.checked=model.prefs[name]
+       input.disabled=model.prefs.original&&name==='example'
+    }
+    if(!$('duplicates').disabled)$('duplicates').checked=session.duplicates
+ }
  else if(mode==='review'&&showing){
     const c=model.cards.get(showing.id)
     if(!c||c.head!==showing.head||c.suspended!==showing.suspended||c.buriedUntil!==showing.buriedUntil){
@@ -287,6 +302,14 @@ async function refresh(){
            mediaMessage(cached.offline.missing.length?'Some media is missing · Sync to finish':'Ready offline')
            update(cached);home()
         }
+      }
+      // Rollover and due learning cards must work without a server reply.
+      if(model&&!locked){
+        if(model.expired()){
+           const current=revision,local=await api.snapshot()
+           if(!locked&&current===revision)update(local)
+        }
+        if(!locked&&(mode==='home'||mode==='overview'))refreshScreen()
       }
       let version=revision,data=await api.sync()
       // A local grade may have committed after sync read its snapshot.
@@ -343,7 +366,9 @@ $('undo').onclick=undo
 $('settings').onclick=()=>{if(model)settings()}
 sync.onclick=refresh
 document.addEventListener('keydown',e=>{
- if(e.repeat||$('reportMenu')?.open||e.target.closest('input,textarea,#more,#report')||mode!=='review'||browsing||locked)return
+ if(e.repeat||e.defaultPrevented||e.isComposing||e.altKey||e.metaKey||e.ctrlKey||e.shiftKey||
+    $('reportMenu')?.open||mode!=='review'||browsing||locked)return
+ if(e.target.closest('button,summary,a,input,textarea,select,[contenteditable]'))return
  if([' ','Enter','1','2','3','4'].includes(e.key)){
    e.preventDefault()
    if(!flipped)study(showing,true)

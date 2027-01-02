@@ -14,7 +14,7 @@ export function noteCard(note,collection){
  const reading=ruby&&ruby!==word?ruby:note.reading||f.ExpressionReading||''
  const deckId=collection.decks.find(d=>d.name===note.deck)?.id??collection.defaultDeck
  return {id:'m-'+note.id,deckId,word,reading,
-   meaning:note.meaning||f.MainDefinition||f.Glossary||f.Meaning||'',sentence:f.SentenceFurigana||note.sentence||f.Sentence||'',
+   meaning:note.meaning||f.MainDefinition||f.Glossary||f.Meaning||'',sentence:f.SentenceFurigana||f.Sentence||note.sentence||'',
    translation:f.SentenceTranslation||f.Translation||'',source:f.DocumentTitle||note.source,media:note.media,created:note.created,
    position:note.created,interval:0,state:0,due:0,reps:0,lapses:0}
 }
@@ -73,7 +73,9 @@ export function reconstruct(collection,notes,events,now=Date.now()){
  }
  for(const e of sorted)apply(e)
  // A local grade follows the state on screen. Avoid replaying years of answers per tap.
- return {cards,decks,prefs,accepted,conflicts,apply,day:day(now)}
+ const days=new Map(decks.map(d=>[d.options.rollover,day(now,d.options.rollover)]))
+ const expired=()=>[...days].some(([hour,date])=>day(Date.now(),hour)!==date)
+ return {cards,decks,prefs,accepted,conflicts,apply,expired}
 }
 
 export function queue(model,d,now=Date.now()){

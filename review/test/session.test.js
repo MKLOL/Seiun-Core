@@ -176,3 +176,28 @@ test('interrupted media download resumes, including font files, without fetching
  assert.equal(await (await api.media({},'img')).text(),'mock image')
  assert.equal(await (await api.media({},'_NotoSerifJP.otf')).text(),'mock font')
 })
+
+test('a failed parallel flush waits for other writes before retrying',async()=>{
+ const s=server(),rpc=s.rpc(randomUUID())
+ let calls=0
+ const api=await connect(async(...args)=>{
+   if(args[0]==='put'){
+     calls++
+     if(calls===1)throw Error('offline')
+     if(calls===2)await new Promise(ok=>setTimeout(ok,40))
+   }
+   return rpc(...args)
+ })
+ await api.record(event('rate',{rating:3,card:'a'},epoch))
+ await api.record(event('rate',{rating:2,card:'b'},epoch+1))
+ const first=assert.rejects(api.flush(),/offline/)
+ await Promise.all([first,api.flush()])
+ assert.equal(calls,3)
+ assert.equal((await api.snapshot()).pending,0)
+})
+
+test('video without a separate ruby field keeps the marked occurrence',()=>{
+ const c=noteCard({id:'a'.repeat(64),v:1,word:'橋',created:epoch,media:[],
+   sentence:'橋と橋',fields:{Sentence:'橋と<b>橋</b>'}},blank())
+ assert.equal(c.sentence,'橋と<b>橋</b>')
+})

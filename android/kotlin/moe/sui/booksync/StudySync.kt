@@ -15,6 +15,7 @@ import org.json.JSONObject
 
 private const val PREFIX = "study/v1/"
 private const val DUPLICATES = "study/v1/duplicates"
+private const val EVENT_BYTES = 8192
 private val preferenceRevision = AtomicLong()
 private val eventKey = Regex("study/v1/events/[a-f0-9-]{36}")
 private val noteKey = Regex("study/v1/notes/[a-f0-9]{64}")
@@ -29,8 +30,8 @@ internal class StudyBridge(private val transport: HttpSyncKvTransport, private v
                 key == DUPLICATES -> 5
                 key == PREFIX + "manifest" -> 256 * 1024
                 partKey.matches(key) -> 1024 * 1024
-                noteKey.matches(key) -> 16 * 1024 * 1024
-                eventKey.matches(key) -> 8192
+                noteKey.matches(key) -> CoreStudyNote.MAX
+                eventKey.matches(key) -> EVENT_BYTES
                 else -> error("Invalid resource")
             }
             transport.getBounded(key, max)?.body?.let {
@@ -62,15 +63,16 @@ internal class StudyBridge(private val transport: HttpSyncKvTransport, private v
             val bytes = value.toByteArray()
             if (key == DUPLICATES) {
                 value.toBooleanStrict() // no strings, numbers or JSON objects
+                val receipt = transport.put(key, "application/json", bytes)
+                verifyStudyWrite(transport, key, bytes, receipt)
+                preferenceRevision.incrementAndGet()
             } else {
-                require(eventKey.matches(key) && bytes.size <= 8192)
+                require(eventKey.matches(key) && bytes.size <= EVENT_BYTES)
                 val event = JSONObject(value)
                 require(event.getInt("v") == 1 && event.getString("id") == key.substringAfterLast('/'))
                 require(event.getString("type") in setOf("rate", "undo", "suspend", "bury", "settings"))
+                check(createOrConfirm(transport, key, bytes, EVENT_BYTES))
             }
-            val receipt = transport.put(key, "application/json", bytes)
-            verifyStudyWrite(transport, key, bytes, receipt)
-            if (key == DUPLICATES) preferenceRevision.incrementAndGet()
             true
         }
         else -> error("Unsupported operation")
@@ -109,6 +111,22 @@ private suspend fun verifyStudyWrite(
     if (receipt.etag.removeSurrounding("\"").removePrefix("sha256:") != CoreStudyNote.hash(body)) {
         check(client.getBounded(key, body.size)?.body?.contentEquals(body) == true)
     }
+}
+
+// A lost reply can leave a committed event or note on the server. Only an exact replay succeeds.
+// Use the shared read limit even if this sender has a smaller cap on new notes.
+private suspend fun createOrConfirm(
+    client: HttpSyncKvTransport, key: String, body: ByteArray, readLimit: Int,
+): Boolean {
+    val receipt = try {
+        client.putIfUnchanged(key, "application/json", body, expectedEtag = null)
+    } catch (error: HttpSyncException) {
+        if (error.httpCode != 409 && error.httpCode != 412) throw error
+        val existing = client.getBounded(key, readLimit) ?: throw error
+        return existing.body.contentEquals(body)
+    }
+    verifyStudyWrite(client, key, body, receipt)
+    return true
 }
 
 /** The popup's advisory duplicate check shares one listing per account. Creation is always conditional. */
@@ -175,7 +193,7 @@ internal class BookSyncMining {
         val key = NOTE_PREFIX + destination
         // Guard old servers too. Never reroll a random destination after an uncertain upload.
         if (destination != note.id || note.destination != null) {
-            val prior = client.getBounded(key, STUDY_NOTE_BYTES)
+            val prior = client.getBounded(key, CoreStudyNote.MAX)
             if (prior != null) {
                 if (prior.body.contentEquals(body)) {
                     remember(client, note.id)
@@ -191,18 +209,9 @@ internal class BookSyncMining {
         }
         beforeUpload(destination)
         note.destination = destination
-        try {
-            val receipt = client.putIfUnchanged(key, "application/json", body, expectedEtag = null)
-            verifyStudyWrite(client, key, body, receipt)
-        } catch (e: HttpSyncException) {
-            if (e.httpCode == 412) {
-                remember(client, note.id)
-                if (client.getBounded(key, STUDY_NOTE_BYTES)?.body?.contentEquals(body) == true) return@withLock
-                throw DuplicateStudyWord()
-            }
-            throw e
-        }
+        val confirmed = createOrConfirm(client, key, body, CoreStudyNote.MAX)
         remember(client, note.id)
+        if (!confirmed) throw DuplicateStudyWord()
     }
 
     private suspend fun remember(client: HttpSyncKvTransport, id: String) {
