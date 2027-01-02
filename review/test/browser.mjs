@@ -1,3 +1,4 @@
+import {build} from 'esbuild'
 import {chromium} from 'playwright-core'
 import {readFileSync as read} from 'node:fs'
 import {createHash} from 'node:crypto'
@@ -158,5 +159,43 @@ if(path){
  console.log('Android reports preserve the answer and dismiss the menu before capture.')
  console.log('Browser passed. Ruby, toggles, grades, Undo, keyboard, persistence, injection protection.')
 }
+// Use only synthetic fields here. This also exercises the renderer directly
+// so a prompt regression cannot pass by comparing two copies of the answer.
+const renderer=await build({entryPoints:['src/cards.js'],globalName:'ui',write:false,bundle:true})
+const preview=await browser.newPage()
+await preview.route('**/*',r=>r.abort())
+await preview.addScriptTag({content:renderer.outputFiles[0].text})
+const result=await preview.evaluate(async()=>{
+ const view=ui.cardView({media(){throw Error('Unexpected media')}})
+ const card={word:'月',reading:'月[つき]',sentence:'月が出た',back:'<div class="ig-word">月</div>'}
+ const node=async (c,answer=false,original=false)=>{
+   const target=document.createElement('section')
+   await view.render(c,{original,furigana:true,example:true,autoplay:false},answer,target)
+   return target
+ }
+ const prompts=[]
+ for(const original of [false,true]){
+   for(const [kind,front] of [
+     ['kanji','<div class="front"><span class="medium"><a>moon</a></span></div>'],
+     ['word','<main class="ig-prompt" lang="en">The moon is out.</main>']
+   ]){
+     const target=await node({...card,kind,front},false,original)
+     prompts.push(target.textContent)
+   }
+ }
+ const mined=await node({...card,front:'<div class="def-header">duplicate header</div><div class="ig-front-word">月</div>'},false,true)
+ const gloss='<div class="yomitan-glossary"><ul class="gloss-sc-ul"><li>moon</li><li>month</li></ul></div>'
+ const back='<div class="ig-word-translation">'+gloss+'</div><div class="ig-translation">Moon.WordReadingRomajiMeaning月Grammar: notes</div><details class="ig-details"><div class="ig-primary">'+gloss+'</div></details>'
+ const answer=await node({...card,back},true)
+ const single=await node({...card,back:'<div class="ig-word-translation">'+gloss+'</div>'},true)
+ return {prompts,original:mined.textContent,gloss:answer.querySelector('.ig-word-translation').textContent,
+   details:answer.querySelectorAll('.ig-details .gloss-sc-ul li').length,
+   unmatched:single.querySelectorAll('.gloss-sc-ul li').length,
+   translation:answer.querySelector('.ig-translation').textContent,
+   notes:answer.querySelector('.breakdown').textContent.includes('Grammar: notes')}
+})
+assert.deepEqual(result,{prompts:['moon','The moon is out.','moon','The moon is out.'],original:'月',
+   gloss:'moon; month',details:2,unmatched:2,translation:'Moon.',notes:true})
+console.log('Recall direction, vocabulary, original fronts and complete dictionary details passed.')
 assert.deepEqual(errors,[])
 }finally{await browser.close()}

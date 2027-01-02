@@ -6,10 +6,40 @@
 #report{padding:10px 20px;min-height:48px;color:var(--ink)}
 #back{font-size:2rem;line-height:1;padding:0 10px}main{width:min(100%,890px);margin:0 auto;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:16px}#notice{font-size:.85rem;text-align:center;background:var(--soft);padding:6px}#buttons{display:flex;gap:9px;width:min(100%,870px);margin:0 auto;padding:10px 14px 14px}#buttons button,.secondary{border-radius:11px;padding:13px 8px;flex:1;font-weight:600;min-width:0}.primary{background:#166bca;color:white}.secondary{background:var(--soft);color:var(--accent)}
 .decklist,.panel,.overview,.results{background:var(--panel);border-radius:15px;overflow:hidden}.row,.line{width:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px;border-bottom:1px solid var(--line);text-align:left;color:var(--ink)}.row:last-child,.line:last-child{border-bottom:0}.labels,.muted,.status,small,.source{color:var(--sub);font-size:.84rem;font-weight:400}.status{text-align:center}.deckname{font-size:1.04rem;font-weight:600;overflow-wrap:anywhere}.deckname small{display:block;margin-top:4px}.counts{display:grid;grid-template-columns:repeat(3,minmax(37px,1fr));width:36%;min-width:138px;flex-shrink:0;text-align:right;font-weight:600;font-variant-numeric:tabular-nums}.labels .counts{font-weight:500}.new,.g3{color:var(--accent)}.learning,.g0{color:var(--red)}.review,.g2{color:var(--green)}.zero{color:var(--sub);font-weight:400}.overview,.panel{max-width:540px;padding:24px;margin:12px auto}.overview h2,.panel h2{font-size:1.35rem;overflow-wrap:anywhere;margin:0 0 12px}.panel .line,.overview .line{padding:15px 0}.panel input{width:23px;height:23px}
-.review-top{display:flex;align-items:center;gap:4px;font-size:.87rem}.review-top .counts{margin-right:auto;text-align:left;max-width:155px}.side{border-radius:16px;background:var(--panel);overflow-wrap:anywhere}.question{min-height:calc(100% - 48px);display:grid;align-items:center;cursor:pointer}.prompt,.answer{text-align:center;padding:clamp(14px,4vw,40px)}.word,.ig-word,.large.japanese{font:clamp(44px,10vw,74px)/1.55 var(--jp);letter-spacing:.025em}.word.long{font-size:clamp(28px,6vw,52px)}rt{font-size:.43em;letter-spacing:.04em}.example,.ig-sentence,.medium.japanese{font:clamp(22px,4vw,32px)/1.85 var(--jp);margin:18px auto}.meaning,.ig-word-translation{font-size:1.26rem;font-weight:550;margin:.6em auto}.translation,.ig-translation{color:var(--sub)}.answer img{display:block;max-width:100%;max-height:48vh;margin:12px auto;object-fit:contain;border-radius:6px}.answer details{text-align:left;border-top:1px solid var(--line);padding:10px 0}.answer ul,.answer ol{padding-left:1.5em;text-align:left}.answer .ig-source,.answer .tiny{color:var(--sub);font-size:.84rem}.sound{border-radius:50%;width:44px;height:44px;background:var(--soft);margin:7px}.grade{background:var(--panel);box-shadow:0 0 0 1px var(--line)}.grade small{display:block;font-size:.81rem;margin-bottom:3px}.g1{color:light-dark(#a26000,#ffbe6d)}.search{width:100%;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel);margin-bottom:12px}.item span{font:1.32rem var(--jp);overflow-wrap:anywhere}.item small{flex:none}.results p{padding:0 16px}
+.review-top{display:flex;align-items:center;gap:4px;font-size:.87rem}.review-top .counts{margin-right:auto;text-align:left;max-width:155px}.side{border-radius:16px;background:var(--panel);overflow-wrap:anywhere}.question{min-height:calc(100% - 48px);display:grid;align-items:center;cursor:pointer}.prompt,.answer{text-align:center;padding:clamp(14px,4vw,40px)}.large.japanese{font-family:var(--jp)}rt{font-size:.43em;letter-spacing:.04em}.example,.medium.japanese{font:clamp(22px,4vw,32px)/1.85 var(--jp);margin:18px auto}.meaning{font-size:1.26rem;font-weight:550;margin:.6em auto}.translation{color:var(--sub)}.answer img{display:block;max-width:100%;max-height:48vh;margin:12px auto;object-fit:contain;border-radius:6px}.answer details{text-align:left;border-top:1px solid var(--line);padding:10px 0}.answer ul,.answer ol{padding-left:1.5em;text-align:left}.answer .ig-source,.answer .tiny{color:var(--sub);font-size:.84rem}.sound{border-radius:50%;width:44px;height:44px;background:var(--soft);margin:7px}.grade{background:var(--panel);box-shadow:0 0 0 1px var(--line)}.grade small{display:block;font-size:.81rem;margin-bottom:3px}.g1{color:light-dark(#a26000,#ffbe6d)}.search{width:100%;border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--panel);margin-bottom:12px}.item span{font:1.32rem var(--jp);overflow-wrap:anywhere}.item small{flex:none}.results p{padding:0 16px}
 @media(max-width:450px){main{padding:9px}.row{padding:14px 12px;gap:7px}#buttons{padding:9px;gap:6px}#buttons .grade{padding:11px 2px;font-size:.94rem}.counts{min-width:126px}header button{font-size:.87rem}}
-@media(max-height:480px){.review-top{height:37px}.question{min-height:calc(100% - 40px)}.word{font-size:2.25rem}main{padding:6px}.prompt{padding:8px}.example{margin:4px auto}#buttons{padding:6px}#buttons button{padding:6px}}
+@media(max-height:480px){.review-top{height:37px}.question{min-height:calc(100% - 40px)}main{padding:6px}.prompt{padding:8px}.example{margin:4px auto}#buttons{padding:6px}#buttons button{padding:6px}}
 
+/* Reproduce the imported mining and recall templates without injecting deck CSS. */
+.paper{background:#fffaf0;color:#333}
+@media(prefers-color-scheme:dark){.paper{color:#fcfcfc;background:#2c2c2c}}
+.recall{text-align:center;overflow-wrap:anywhere;padding:18px;align-self:start;line-height:1.45;text-wrap:balance}
+.recall.english{font-family:Georgia,serif;font-size:clamp(26px,8vw,36px);padding-top:52px}
+.recall.keyword{font-size:32px;color:var(--accent)}
+.prompt,.answer{min-width:0}
+.prompt .word,.ig-front-word{font:clamp(44px,18vw,70px)/1.65 var(--jp);letter-spacing:normal}
+.prompt .word rt,.ig-front-word rt{font-size:.32em}
+.prompt .word.long,.answer .word.long{font-size:clamp(28px,6vw,48px)}
+.word ruby,.ig-front-word ruby,.ig-sentence ruby{ruby-position:over;ruby-align:space-around}
+.ig-word,.answer .word{font:34px/1.6 var(--jp);letter-spacing:normal}
+.ig-word rt,.answer .word rt{font-size:13px}
+.ig-word-translation{font-size:20px;line-height:1.4;font-weight:400;margin:0 auto 12px;text-wrap:balance}
+.ig-sentence,.ig-example{font:27px/1.95 var(--jp);margin:10px auto 0;line-break:strict}
+.ig-sentence rt,.ig-example rt{font-size:.5em}
+.ig-translation{font-size:18px;line-height:1.45;margin:3px 0 12px;color:inherit}
+.ig-audio{display:flex;align-items:center;justify-content:center;gap:18px 0;flex-wrap:wrap;margin:8px 0 12px;font-size:13px}
+.ig-audio>span{display:inline-flex;align-items:center;gap:4px;margin-inline:6px}
+.ig-audio .sound{font-size:16px;margin:0;color:inherit;background:transparent;border-radius:0;position:relative}
+.ig-audio .sound::before{content:"";position:absolute;inset:6px;border:1.5px solid;border-radius:50%}
+.ig-picture img{max-height:170px;width:auto;height:auto;margin:14px auto;border-radius:4px}
+.answer .ig-details{border:none;font-size:16px;line-height:1.6;margin-top:8px;padding:0}
+.ig-details summary{text-align:center;cursor:pointer;font-size:14px;opacity:.8;padding:6px}
+.ig-dictionary{overflow-x:auto}
+.ig-source{font-size:13px;opacity:.8}
+.answer .back .medium{font-size:32px}
+.answer .back .large.japanese{font-size:clamp(50px,21vw,96px)}
+@media(max-width:512px){.ig-word,.answer .word{font-size:30px}.ig-sentence,.ig-example{font-size:24px}.ig-translation{font-size:17px}}
+@media(max-height:480px){.prompt .word{font-size:2.25rem}.recall.english{padding-top:12px}}
 .panel h2.mining{margin:24px 0 4px}.panel{margin-top:0}
 /* Multiple on/kun readings on an isolated kanji must wrap above the character. */
 .word .readings{display:inline-flex;max-width:100%;flex-direction:column-reverse;align-items:center}

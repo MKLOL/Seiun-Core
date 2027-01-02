@@ -54,7 +54,7 @@ export function wordNode(card,show){
    if(!base||!kana||field.querySelector('ruby')||kana.length>Math.max(8,base.length*5))term.textContent=word
    else term.append(word.slice(0,start),ruby(base,kana),word.slice(word.length-end))
  }
- if(word.length>8)term.classList.add('long')
+ if(word.length>5)term.classList.add('long')
  return term
 }
 
@@ -80,7 +80,53 @@ function example(node){
  }
  return node
 }
+// Translation and keyword decks test recall in the opposite direction to
+// mined words. Their Japanese fields are the answer, even with examples on.
+function recallCue(card){
+ if(!card.front||!(card.kind==='kanji'||card.front.includes('ig-prompt')))return
+ const doc=DOMPurify.sanitize(card.front,{RETURN_DOM_FRAGMENT:true,
+   ALLOWED_TAGS:['main','div','span','b','i','br'],ALLOWED_ATTR:['class','lang'],ALLOW_DATA_ATTR:false})
+ const sentence=doc.querySelector('.ig-prompt[lang="en"]')
+ const keyword=card.kind==='kanji'&&doc.querySelector('.front .medium')
+ const text=(sentence||keyword)?.textContent?.trim()
+ if(!text)return
+ const cue=el('div',sentence?'recall english':'recall keyword',text)
+ cue.lang='en'
+ return cue
+}
+
+function formatImportedAnswer(body){
+ // Some imported answers repeat the entire dictionary above the sentence.
+ // Keep the full entry under details and show just the first gloss up top.
+ const repeated=body.querySelector('.ig-word-translation .yomitan-glossary')
+ if(repeated){
+   const full=body.querySelector('.ig-details .ig-primary .yomitan-glossary')
+   if(full&&full.textContent.trim()===repeated.textContent.trim()){
+     const list=repeated.querySelector('.gloss-sc-ul,.glossary-content ul[lang="en"],ul.glossary-list')
+     const gloss=list?Array.from(list.children,item=>item.textContent.trim()).filter(Boolean).slice(0,4).join('; '):
+       repeated.querySelector('.glossary-content.text > span.text')?.textContent.trim()
+     if(gloss)repeated.replaceWith(gloss)
+   }
+ }
+ // Preserve a legacy flattened word table without letting it bury the media.
+ const translation=body.querySelector('.ig-translation')
+ const text=translation?.textContent||''
+ const heading='WordReadingRomajiMeaning'
+ const table=text.indexOf(heading)
+ const grammar=text.indexOf('Grammar:',table)
+ if(table>0&&grammar>table&&translation.childElementCount===0){
+   const extra=el('details','ig-details breakdown')
+   extra.append(el('summary','','Word breakdown and grammar'),el('p','',text.slice(table+heading.length,grammar)),el('p','',text.slice(grammar)))
+   translation.textContent=text.slice(0,table).trim()
+   const details=body.querySelector('.ig-details')
+   if(details)details.before(extra)
+   else body.append(extra)
+ }
+}
+
 export function front(card,prefs){
+ const cue=recallCue(card)
+ if(cue)return cue
  const result=el('article','prompt')
  result.append(wordNode(card,prefs.furigana))
  if(prefs.example&&card.sentence){
@@ -106,10 +152,19 @@ export function cardView(api){
    stop()
    const gen=generation
    const active=()=>gen===generation
-   if(!answer&&(!prefs.original||!card.front)){target.append(front(card,prefs));return}
+   const imported=card.front||''
+   target.classList.toggle('paper',!imported||imported.includes('front-vocab')||imported.includes('ig-prompt'))
+   if(!answer){
+     const prompt=front(card,prefs)
+     if(!prefs.original||!imported||prompt.classList.contains('recall')){target.append(prompt);return}
+   }
    const body=el('article','answer card')
    body.lang='ja'
-   if(card.back)body.append(clean(answer?card.back:card.front))
+   if(card.back){
+     body.append(clean(answer?card.back:card.front))
+     if(answer)formatImportedAnswer(body)
+     else if(body.querySelector('.ig-front-word'))body.querySelector('.def-header')?.remove()
+   }
    else{
      body.append(wordNode(card,true))
      for(const [cls,text] of [['meaning',card.meaning],['example',card.sentence],['translation',card.translation]]){
