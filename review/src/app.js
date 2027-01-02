@@ -311,11 +311,37 @@ async function refresh(){
  })()
  return syncing
 }
+// Keep the report action available even if Study cannot connect to Book Sync.
+if(globalThis.SeiunCards){
+ const menu=el('dialog'),more=button('⋮',()=>{
+    menu.showModal()
+    more.setAttribute('aria-expanded','true')
+ })
+ more.id='more'
+ more.setAttribute('aria-label','More options')
+ more.setAttribute('aria-haspopup','dialog')
+ more.setAttribute('aria-expanded','false')
+ menu.id='reportMenu'
+ menu.setAttribute('aria-label','Study options')
+ menu.onclose=()=>more.setAttribute('aria-expanded','false')
+ menu.onclick=e=>{if(e.target===menu)menu.close()}
+ const report=button('Report a bug',()=>{
+    menu.close()
+    more.blur()
+    // Let the WebView paint the unobscured card before the native screenshot.
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{
+       request('report').catch(()=>announce('Couldn’t open the bug reporter. Try again.'))
+    }))
+ })
+ report.id='report'
+ menu.append(report)
+ $('settings').after(more,menu)
+}
 $('undo').onclick=undo
 $('settings').onclick=()=>{if(model)settings()}
 sync.onclick=refresh
 document.addEventListener('keydown',e=>{
- if(e.repeat||e.target.matches('input,textarea')||mode!=='review'||browsing||locked)return
+ if(e.repeat||$('reportMenu')?.open||e.target.closest('input,textarea,#more,#report')||mode!=='review'||browsing||locked)return
  if([' ','Enter','1','2','3','4'].includes(e.key)){
    e.preventDefault()
    if(!flipped)study(showing,true)

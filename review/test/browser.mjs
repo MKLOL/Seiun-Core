@@ -110,6 +110,36 @@ if(path){
    await page.waitForFunction(()=>!document.querySelector('#sync').disabled)
    assert.equal(ratings().length,2)
  }
+ assert.equal(await page.locator('#more').count(),0)
+ // Use a native bridge with a fresh, synthetic deck. Opening/dismissing a
+ // report must never grade a card or include the menu in the screenshot.
+ await page.setViewportSize({width:320,height:640})
+ await page.addInitScript(fixture=>{
+   window.reports=[]
+   window.SeiunCards={postMessage(text){
+      const {op,id,key}=JSON.parse(text)
+      const result=op==='identity'?'android-fixture':op==='get'?fixture[key.slice(9)]??null:op==='list'?[]:true
+      if(op==='report')window.reports.push({open:document.querySelector('dialog').open,buttons:document.querySelectorAll('.grade').length})
+      window.SeiunCards.onmessage({data:JSON.stringify({id,result})})
+   }}
+ },Object.fromEntries([...files].filter(([k])=>k==='manifest'||k.startsWith('data/')).map(([k,b])=>[k,b.toString('base64')])))
+ await page.reload()
+ await tap('Study now')
+ await tap('Show answer')
+ await tap('More options')
+ await page.keyboard.press('1')
+ await page.keyboard.press('Escape')
+ await page.waitForFunction(()=>!document.querySelector('dialog').open)
+ assert.deepEqual(await page.evaluate(()=>window.reports),[])
+ assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
+ for(let i=1;i<=2;i++){
+    await tap('More options')
+    await tap('Report a bug')
+    await page.waitForFunction(n=>window.reports.length===n,i)
+    assert.deepEqual(await page.evaluate(()=>window.reports.at(-1)),{open:false,buttons:4})
+    assert.equal(await page.locator('.answer rt').innerText(),'ちか')
+ }
+ console.log('Android reports preserve the answer and dismiss the menu before capture.')
  console.log('Browser passed. Ruby, toggles, grades, Undo, keyboard, persistence, injection protection.')
 }
 assert.deepEqual(errors,[])
