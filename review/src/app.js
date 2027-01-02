@@ -256,7 +256,7 @@ function settings(){
    el('p','muted','Applies to all connected apps. Each copy keeps its own media and schedule.'))
  section.append(el('p','muted','Your original deck settings control new cards, review limits and retention.'))
  section.append(el('h2','mining','Offline study'),mediaLabel(),
-   el('p','muted','Sync saves card text, pictures and audio on this device. Leave Study open until it says Ready offline. Reviews sync when you reconnect.'))
+   el('p','muted','Sync saves card text, pictures and audio on this device. Leave Study open until it says Ready offline. After reconnecting, open Study to sync any offline reviews.'))
  main.append(section)
 }
 function refreshScreen(){
