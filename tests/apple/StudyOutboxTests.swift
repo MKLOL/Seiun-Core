@@ -15,7 +15,14 @@ private actor JournalServer: HttpSyncKvTransport {
     func reject(_ code: Int) { mode = .reject; rejection = code }
     var imported: [String] = []
     var notes: [String: Data] = [:]
+    private var ignoresConditions = false
+    func seedLegacyServer(with note: StudyNote) throws {
+        ignoresConditions = true
+        notes[StudySync.notes + note.id] = try JSONEncoder().encode(note)
+    }
     var puts: [String] = []
+    private var preferenceReceipt: HttpSyncKvWriteResponse?
+    func replyToPreference(with receipt: HttpSyncKvWriteResponse) { preferenceReceipt = receipt }
     private var stalled: CheckedContinuation<Void,Never>?
 
     func configure(_ mode: Mode, duplicates: Bool = false, imported: [String] = []) {
@@ -48,15 +55,18 @@ private actor JournalServer: HttpSyncKvTransport {
         XCTAssertEqual(condition, .absent)
         puts.append(key)
         if mode == .reject { throw HttpSyncError("Rejected", statusCode: rejection) }
-        if notes[key] != nil { throw HttpSyncError("Existing", statusCode: 412) }
+        if !ignoresConditions, notes[key] != nil { throw HttpSyncError("Existing", statusCode: 412) }
         if mode != .falseReceipt { notes[key] = body }
         if mode == .loseReply { throw URLError(.networkConnectionLost) }
         return .init(key: key, lastModified: "", etag: nil)
     }
 
     func put(key: String, contentType: String, body: Data) async throws -> HttpSyncKvWriteResponse {
-        XCTFail("Must be conditional")
-        throw URLError(.badURL)
+        guard key == StudySync.duplicates, let preferenceReceipt else {
+            XCTFail("Must be conditional")
+            throw URLError(.badURL)
+        }
+        return preferenceReceipt
     }
     func putFile(key: String, contentType: String, fileURL: URL) async throws -> HttpSyncKvWriteResponse { throw URLError(.badURL) }
     func list(prefix: String?, since: String?, cursor: String?, limit: Int?) async throws -> HttpSyncKvList { throw URLError(.badURL) }
@@ -138,6 +148,58 @@ final class StudyOutboxTests: XCTestCase {
         XCTAssertEqual(writes.count, 1)
     }
 
+    func testLegacyServerCannotReplaceACardWhenDuplicatesAreOff() async throws {
+        let queue = StudyOutbox(directory: root()), client = JournalServer()
+        let prior = note(created: 1)
+        try await client.seedLegacyServer(with: prior)
+        await client.configure(.online)
+        do {
+            _ = try await queue.submit(note(created: 2), account: "a", using: client)
+            XCTFail("The existing note must stay intact")
+        } catch StudySync.Failure.duplicate {}
+        let writes = await client.puts
+        XCTAssertTrue(writes.isEmpty)
+        let remote = await client.notes
+        let original = try XCTUnwrap(remote[StudySync.notes + prior.id])
+        XCTAssertEqual(try JSONDecoder().decode(StudyNote.self, from: original), prior)
+    }
+
+    func testLegacyServerPreservesConcurrentAddsAndReusesTheJournaledCopyOnLostReply() async throws {
+        for retry in [false, true] {
+            let dir = root(), client = JournalServer()
+            let prior = note(created: 1), mine = note(created: 2)
+            if retry {
+                // Initial create was journaled but never reached storage.
+                await client.configure(.falseReceipt)
+                let result = try await StudyOutbox(directory: dir).submit(mine, account: "a", using: client)
+                XCTAssertFalse(result.uploaded)
+            }
+            try await client.seedLegacyServer(with: prior)
+            await client.configure(.loseReply, duplicates: true)
+            let queue = StudyOutbox(directory: dir)
+            if retry {
+                let busy = await queue.flush(account: "a", using: client)
+                XCTAssertEqual(busy.pending, 1)
+            } else {
+                let result = try await queue.submit(mine, account: "a", using: client)
+                XCTAssertFalse(result.uploaded)
+            }
+            await client.configure(.online, duplicates: false)
+            let done = await StudyOutbox(directory: dir).flush(account: "a", using: client)
+            XCTAssertEqual(done, .init())
+            let writes = await client.puts
+            XCTAssertEqual(writes.count, retry ? 2 : 1)
+            let remote = await client.notes
+            XCTAssertEqual(remote.count, 2)
+            let canonical = StudySync.notes + prior.id
+            let copy = try XCTUnwrap(writes.last)
+            XCTAssertNotEqual(copy, canonical)
+            XCTAssertEqual(try JSONDecoder().decode(StudyNote.self, from: XCTUnwrap(remote[canonical])), prior)
+            let saved = try JSONDecoder().decode(StudyNote.self, from: XCTUnwrap(remote[copy]))
+            XCTAssertEqual(saved, mine.withID(String(copy.dropFirst(StudySync.notes.count))))
+        }
+    }
+
     func testLostReceiptReusesOriginalDestinationEvenAfterPolicyChange() async throws {
         for imported in [false, true] {
             let dir = root(), client = JournalServer(), card = note()
@@ -215,13 +277,31 @@ final class StudyOutboxTests: XCTestCase {
         XCTAssertEqual(stored.count, 2)
     }
 
+    @MainActor func testDuplicatePreferenceRequiresMatchingReceiptOrExactReadback() async throws {
+        let client = JournalServer()
+        let key = StudySync.duplicates
+        func write() async throws {
+            _ = try await StudySync.request(op: "put", key: key, value: "true", account: "a", client: client, core: { _, _ in 5 })
+        }
+        await client.configure(.online, duplicates: true)
+        for receipt in [HttpSyncKvWriteResponse(key: "other", lastModified: ""),
+                        HttpSyncKvWriteResponse(key: key, lastModified: "", size: 123)] {
+            await client.replyToPreference(with: receipt)
+            do { try await write(); XCTFail("An unrelated receipt was accepted") } catch is HttpSyncError {}
+        }
+        await client.replyToPreference(with: .init(key: key, lastModified: "", etag: "opaque"))
+        try await write()
+        await client.configure(.online, duplicates: false)
+        do { try await write(); XCTFail("A different value was accepted") } catch is HttpSyncError {}
+    }
+
     @MainActor func testReviewBridgeRejectsUnverifiedEventAndConfirmsOnlyExactReplay() async throws {
         let client = JournalServer()
         let id = UUID().uuidString.lowercased()
         func write(_ rating: Int) async throws {
-            let body = #"{"v":1,"id":"\#(id)","type":"rate","rating":\#(rating)}"#
+            let body = #"{"v":1,"id":"\#(id)","type":"rate","time":20,"card":"42","rating":\#(rating)}"#
             _ = try await StudySync.request(op: "put", key: StudySync.events + id,
-                                            value: body, account: "a", client: client)
+                                            value: body, account: "a", client: client, core: { _, _ in 8192 })
         }
         await client.configure(.falseReceipt)
         do { try await write(1); XCTFail("Unverified event was accepted") } catch is HttpSyncError {}
@@ -274,6 +354,36 @@ final class StudyOutboxTests: XCTestCase {
         await client.configure(.online)
         let retried = await StudyOutbox(directory: dir).flush(account: "a", using: client, retryHeld: true)
         XCTAssertEqual(retried, .init())
+    }
+
+    func testStatusCountsTheBacklogAndOnlyOffersThreeVerifiedPreviews() async throws {
+        let dir = root(), client = JournalServer(), queue = StudyOutbox(directory: dir)
+        let cards = (1...7).map { note("語\($0)", created: Int64($0)) }
+        for card in cards { _ = try await queue.submit(card, account: "a", using: client) }
+        await client.configure(.online, imported: cards.map(\.id))
+        let held = await queue.flush(account: "a", using: client)
+        XCTAssertEqual(held.conflicts, 7)
+        XCTAssertEqual(held.conflictWords, ["語1", "語2", "語3"])
+        let account = dir.appendingPathComponent(StudySync.identifier("a"))
+        for item in held.duplicates {
+            try Data("broken".utf8).write(to: account.appendingPathComponent(item.id))
+        }
+        let restored = StudyOutbox(directory: dir)
+        let after = await restored.status(account: "a")
+        XCTAssertEqual(after.conflicts, 7)
+        XCTAssertEqual(after.conflictWords, ["語4", "語5", "語6"])
+        try await restored.discardConflict(XCTUnwrap(after.duplicates.first), account: "a")
+        let next = await restored.status(account: "a")
+        XCTAssertEqual(next.conflicts, 6)
+        XCTAssertEqual(next.conflictWords, ["語5", "語6", "語7"])
+        let other = await restored.status(account: "b")
+        XCTAssertEqual(other, .init())
+
+        await client.configure(.reject)
+        let failed = await restored.flush(account: "a", using: client, retryHeld: true)
+        XCTAssertEqual(failed.conflicts, 0)
+        XCTAssertEqual(failed.failed, 6)
+        XCTAssertEqual(failed.failedWords, ["語5", "語6", "語7"])
     }
 
     func testCorruptEntryRemainsOnDiskAndDoesNotBlockFollowingNote() async throws {

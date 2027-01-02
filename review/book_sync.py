@@ -2,6 +2,8 @@
 import hashlib, json, re, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
+MANIFEST_LIMIT=256<<10
+DATA_LIMIT=1<<20
 API='https://seiun.moe/api/book_sync/v1/'
 PREFIX='study/v1/'
 READ=r'study/v1/(manifest|known|duplicates|new-order|data/[a-f0-9]{64}|notes/[a-f0-9]{64}|events/[a-f0-9-]{36})'
@@ -189,6 +191,11 @@ def publish(client,root,stage,extend=False):
     names=json.loads((root/'files.json').read_text())
     manifest=(root/'manifest').read_bytes()
     known=(root/'known').read_bytes()
+    # Reject imports that a supported reader could not open, before any PUT.
+    if len(manifest)>MANIFEST_LIMIT or len(known)>16<<20:raise ValueError('Oversized Study index')
+    for name in names:
+        if not re.fullmatch('[0-9a-f]{64}',name):raise ValueError('Invalid chunk')
+        if (data/name).stat().st_size>DATA_LIMIT:raise ValueError('Oversized Study chunk')
     baseline=extension(client,manifest,root) if extend else None
     old_known=client.get(PREFIX+'known') if extend else None
     if old_known and not set(json.loads(old_known)).issubset(json.loads(known)):raise ValueError('Would remove known words')
@@ -200,7 +207,6 @@ def publish(client,root,stage,extend=False):
     preflight()
     uploaded=client.listing(PREFIX+'data/')
     def transfer(name):
-        if not re.fullmatch('[0-9a-f]{64}',name):raise ValueError('Invalid chunk')
         key=PREFIX+'data/'+name
         if key in uploaded:
             if uploaded[key]!='sha256:'+name:raise ValueError('Existing chunk differs')

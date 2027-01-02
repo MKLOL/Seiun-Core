@@ -8,6 +8,9 @@ const JSON: &str = "application/json; charset=utf-8";
 pub(crate) fn handle(operation: &str, input: Value) -> Result<Value, String> {
     match operation {
         "sync.request" => request(decode(input)?),
+        "sync.study-access" => study_access(decode(input)?)
+            .map(Value::from)
+            .ok_or_else(|| "Invalid Study request".into()),
         "sync.error-message" => {
             let error: ErrorInput = decode(input)?;
             Ok(json!(error_message(error)))
@@ -23,6 +26,91 @@ pub(crate) fn handle(operation: &str, input: Value) -> Result<Value, String> {
 
 fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T, String> {
     serde_json::from_value(input).map_err(|error| format!("Invalid sync input: {error}"))
+}
+
+/// The reviewer is a narrower client than the native KV transport. Both mobile
+/// hosts ask here before opening a request. Return the body limit in bytes.
+/// Never rewrite the event – a retry must match the originally submitted bytes.
+#[derive(Deserialize)]
+struct StudyRequest {
+    op: String,
+    key: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn study_access(input: StudyRequest) -> Option<usize> {
+    let path = input.key.strip_prefix("study/v1/")?;
+    let value = input.value.as_str();
+    let event = path.strip_prefix("events/");
+    const EVENT_BYTES: usize = 8192;
+    match (input.op.as_str(), path) {
+        ("get", "manifest") => Some(256 << 10),
+        ("get", "new-order") => Some(512 << 10),
+        ("get", "duplicates") => Some(5),
+        ("get", _) if path.strip_prefix("data/").is_some_and(is_hash) => Some(1 << 20),
+        ("get", _) if path.strip_prefix("notes/").is_some_and(is_hash) => Some(16 << 20),
+        // Keep earlier event keys readable. New events use crypto.randomUUID().
+        ("get", _)
+            if event.is_some_and(|id| {
+                id.len() == 36 && id.bytes().all(|b| b == b'-' || is_lower_hex(b))
+            }) =>
+        {
+            Some(EVENT_BYTES)
+        }
+        ("list", "notes/" | "events/")
+            if value.is_empty()
+                || (value.len() <= 40 && chrono::DateTime::parse_from_rfc3339(value).is_ok()) =>
+        {
+            Some(0)
+        }
+        ("put", "duplicates") if matches!(value, "true" | "false") => Some(5),
+        ("put", _) if value.len() <= EVENT_BYTES && valid_review(event?, value) => {
+            Some(EVENT_BYTES)
+        }
+        _ => None,
+    }
+}
+
+fn valid_review(id: &str, value: &str) -> bool {
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => is_lower_hex(b),
+        })
+    {
+        return false;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(value) else {
+        return false;
+    };
+    // The web reader uses Number.isSafeInteger and refuses to advance its cursor
+    // on a mismatched record. Do not let a bad immutable event strand every device.
+    if event["v"] != 1
+        || event["id"] != id
+        || !event["time"]
+            .as_i64()
+            .is_some_and(|time| time.unsigned_abs() <= (1u64 << 53) - 1)
+    {
+        return false;
+    }
+    let text = |key: &str| event[key].as_str().is_some_and(|s| !s.is_empty());
+    match event["type"].as_str() {
+        Some("rate") => text("card") && matches!(event["rating"].as_u64(), Some(1..=4)),
+        Some("undo") => text("target"),
+        Some("suspend") => text("card") && event["value"].is_boolean(),
+        Some("bury") => text("card") && event.get("value").is_none_or(Value::is_boolean),
+        Some("settings") => event["changes"].is_object(),
+        _ => false,
+    }
+}
+
+fn is_lower_hex(b: u8) -> bool {
+    matches!(b, b'0'..=b'9' | b'a'..=b'f')
+}
+
+fn is_hash(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(is_lower_hex)
 }
 
 #[derive(Deserialize)]
@@ -291,17 +379,38 @@ struct DigestInput {
 }
 
 fn is_payload_digest(digest: &str) -> bool {
-    digest.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    digest.strip_prefix("sha256:").is_some_and(is_hash)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_study_bridge_contract() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../fixtures/study/bridge.json")).unwrap();
+        for row in cases {
+            let result = handle("sync.study-access", row.clone());
+            if row["limit"].is_null() {
+                assert!(result.is_err(), "accepted {}", row["name"]);
+            } else {
+                assert_eq!(result.unwrap(), row["limit"], "{}", row["name"]);
+            }
+        }
+    }
+
+    #[test]
+    fn study_event_limit_counts_utf8_bytes() {
+        let id = "ee02920b-0a98-4ce5-bd0d-9d338ee0c961";
+        let body = json!({"id":id,"v":1,"time":1,"type":"settings","changes":{"word":"日本語"}})
+            .to_string();
+        let value = format!("{body}{}", " ".repeat(8192 - body.len()));
+        let mut request = json!({"op":"put","key":format!("study/v1/events/{id}"),"value":value});
+        assert!(handle("sync.study-access", request.clone()).is_ok());
+        request["value"] = json!(value + " ");
+        assert!(handle("sync.study-access", request).is_err());
+    }
 
     fn prepared(action: Value) -> Value {
         let mut input = action.as_object().unwrap().clone();

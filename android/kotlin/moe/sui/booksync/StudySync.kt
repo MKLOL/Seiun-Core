@@ -9,74 +9,72 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import moe.sui.anki.StudyNote as CoreStudyNote
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val PREFIX = "study/v1/"
 private const val DUPLICATES = "study/v1/duplicates"
-private const val EVENT_BYTES = 8192
 private val preferenceRevision = AtomicLong()
-private val eventKey = Regex("study/v1/events/[a-f0-9-]{36}")
 private val noteKey = Regex("study/v1/notes/[a-f0-9]{64}")
-private val partKey = Regex("study/v1/data/[a-f0-9]{64}")
 
 /** Only this page's namespace crosses the bridge. No endpoint, token or generic KV access. */
-internal class StudyBridge(private val transport: HttpSyncKvTransport, private val account: String) {
-    suspend fun run(op: String, key: String, value: String): Any = when (op) {
-        "identity" -> account
-        "get" -> {
-            val max = when {
-                key == DUPLICATES -> 5
-                key == PREFIX + "new-order" -> 512 * 1024
-                key == PREFIX + "manifest" -> 256 * 1024
-                partKey.matches(key) -> 1024 * 1024
-                noteKey.matches(key) -> CoreStudyNote.MAX
-                eventKey.matches(key) -> EVENT_BYTES
-                else -> error("Invalid resource")
+internal class StudyBridge(
+    private val transport: HttpSyncKvTransport,
+    private val account: String,
+    private val core: (String, JsonObject) -> JsonElement,
+) {
+    suspend fun run(op: String, key: String, value: String): Any {
+        if (op == "identity") return account
+        val max = core("sync.study-access", buildJsonObject {
+            put("op", op)
+            put("key", key)
+            put("value", value)
+        }).jsonPrimitive.int
+        return when (op) {
+            "get" -> {
+                transport.getBounded(key, max)?.body?.let {
+                    if (key == DUPLICATES) it.decodeToString().toBooleanStrict()
+                    Base64.getEncoder().encodeToString(it)
+                } ?: JSONObject.NULL
             }
-            transport.getBounded(key, max)?.body?.let {
-                if (key == DUPLICATES) it.decodeToString().toBooleanStrict()
-                Base64.getEncoder().encodeToString(it)
-            } ?: JSONObject.NULL
-        }
-        "list" -> {
-            require(key == PREFIX + "notes/" || key == PREFIX + "events/")
-            val result = JSONArray()
-            var cursor: String? = null
-            do {
-                val page = transport.list(
-                    prefix = key, since = value.takeIf { it.isNotBlank() }, cursor = cursor, limit = 1000,
-                )
-                for (row in page.keys) {
-                    require(row.key.startsWith(key))
-                    result.put(JSONObject().put("key", row.key).put("etag", row.etag)
-                        .put("lastModified", row.lastModified))
+            "list" -> {
+                val result = JSONArray()
+                var cursor: String? = null
+                do {
+                    val page = transport.list(
+                        prefix = key, since = value.takeIf { it.isNotBlank() }, cursor = cursor, limit = 1000,
+                    )
+                    for (row in page.keys) {
+                        require(row.key.startsWith(key))
+                        result.put(JSONObject().put("key", row.key).put("etag", row.etag)
+                            .put("lastModified", row.lastModified))
+                    }
+                    val previous = cursor
+                    cursor = if (page.truncated) requireNotNull(page.nextCursor).also {
+                        require(it.isNotEmpty() && (previous == null || it > previous))
+                    } else null
+                } while (cursor != null)
+                result
+            }
+            "put" -> {
+                val bytes = value.toByteArray()
+                if (key == DUPLICATES) {
+                    val receipt = transport.put(key, "application/json", bytes)
+                    verifyStudyWrite(transport, key, bytes, receipt)
+                    preferenceRevision.incrementAndGet()
+                } else {
+                    check(createOrConfirm(transport, key, bytes, max))
                 }
-                val previous = cursor
-                cursor = if (page.truncated) requireNotNull(page.nextCursor).also {
-                    require(it.isNotEmpty() && (previous == null || it > previous))
-                } else null
-            } while (cursor != null)
-            result
-        }
-        "put" -> {
-            val bytes = value.toByteArray()
-            if (key == DUPLICATES) {
-                value.toBooleanStrict() // no strings, numbers or JSON objects
-                val receipt = transport.put(key, "application/json", bytes)
-                verifyStudyWrite(transport, key, bytes, receipt)
-                preferenceRevision.incrementAndGet()
-            } else {
-                require(eventKey.matches(key) && bytes.size <= EVENT_BYTES)
-                val event = JSONObject(value)
-                require(event.getInt("v") == 1 && event.getString("id") == key.substringAfterLast('/'))
-                require(event.getString("type") in setOf("rate", "undo", "suspend", "bury", "settings"))
-                check(createOrConfirm(transport, key, bytes, EVENT_BYTES))
+                true
             }
-            true
+            else -> error("Unsupported operation")
         }
-        else -> error("Unsupported operation")
     }
 }
 
@@ -149,7 +147,7 @@ internal class BookSyncMining {
         client.getBounded(DUPLICATES, 5)?.body?.decodeToString()?.toBooleanStrict() ?: false
 
     private suspend fun imported(client: HttpSyncKvTransport): Set<String> =
-        client.getBounded("study/v1/known", 8 * 1024 * 1024)?.let { Json.decodeFromString<Set<String>>(it.body.decodeToString()) }.orEmpty()
+        client.getBounded("study/v1/known", CoreStudyNote.MAX)?.let { Json.decodeFromString<Set<String>>(it.body.decodeToString()) }.orEmpty()
 
     suspend fun isDuplicate(client: HttpSyncKvTransport, word: String): Boolean = mutex.withLock {
         val now = System.nanoTime()
@@ -203,9 +201,10 @@ internal class BookSyncMining {
                 val prior = client.getBounded(key, CoreStudyNote.MAX)
                 if (prior != null) return prior.body.contentEquals(body)
             }
-            if (!allowed && (id != note.id || (note.destination != null && note.id in imported(client)))) {
-                throw DuplicateStudyWord()
-            }
+            if (id != note.id && !allowed) throw DuplicateStudyWord()
+            // A new import can claim the canonical word while a previous attempt is offline.
+            // Return a conflict so that only an allowed duplicate gets a fresh, journaled ID.
+            if (id == note.id && note.destination != null && note.id in imported(client)) return false
             beforeUpload(id)
             note.destination = id
             return createOrConfirm(client, key, body, CoreStudyNote.MAX)

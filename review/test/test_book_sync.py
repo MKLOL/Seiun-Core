@@ -209,6 +209,41 @@ class IncrementalTests(unittest.TestCase):
 
 
 class ReviewEventTests(unittest.TestCase):
+    def test_study_access_contract(self):
+        cases = Path(__file__).resolve().parents[2] / 'fixtures/study/bridge.json'
+        for case in json.loads(cases.read_text()):
+            args = (case['op'], case['key'], case['value'])
+            with self.subTest(case=case['name']):
+                if case['limit'] is None:
+                    with self.assertRaises(ValueError):
+                        desktop.review_limit(*args)
+                else:
+                    self.assertEqual(desktop.review_limit(*args), case['limit'])
+
+    def test_invalid_event_does_not_reach_transport(self):
+        from unittest.mock import Mock
+        session = Mock(account='fixture')
+        key = PREFIX+'events/ee02920b-0a98-4ce5-bd0d-9d338ee0c961'
+        with self.assertRaises(ValueError):
+            desktop.rpc(session,dict(op='put',account=session.account,key=key,value='{"v":1,"rating":3}'))
+        session.connect.assert_not_called()
+
+    def test_oversized_import_stops_before_any_writes(self):
+        from book_sync import DATA_LIMIT, MANIFEST_LIMIT
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'data').mkdir()
+            name = 'a' * 64
+            (root/'files.json').write_text(json.dumps([name]))
+            (root/'known').write_bytes(b'[]')
+            for index,chunk,reason in [(MANIFEST_LIMIT+1,1,'index'), (2,DATA_LIMIT+1,'chunk')]:
+                (root/'manifest').write_bytes(b' ' * index)
+                (root/'data'/name).write_bytes(b'x' * chunk)
+                client = Store()
+                with self.assertRaisesRegex(ValueError,reason):
+                    publish(client,root,False)
+                self.assertEqual(client.files,{})
+
     def test_immutable_event_replay_and_mutable_setting(self):
         from urllib.error import HTTPError
         from book_sync import Client

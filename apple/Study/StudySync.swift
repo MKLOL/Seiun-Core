@@ -41,61 +41,50 @@ nonisolated enum StudySync {
         return allowDuplicates ? identifier(UUID().uuidString) : nil
     }
 
-    private static func readable(_ key: String) -> Bool {
-        guard key.hasPrefix("study/v1/"), key.utf8.count <= 512,
-              key.utf8.allSatisfy({ byte in
-                  (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) ||
-                      [45, 46, 47, 95].contains(byte)
-              }) else { return false }
-        let components = key.split(separator: "/", omittingEmptySubsequences: false)
-        return components.count > 2 && components[2] != "backup" &&
-            components.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
-    }
-
     @MainActor static func request(op: String, key: String, value: String?, account: String,
-                        client: HttpSyncKvTransport) async throws -> Any {
+                                   client: HttpSyncKvTransport,
+                                   core: (String, [String: Any]) throws -> Any) async throws -> Any {
+        if op == "identity" { return account }
+        let input = ["op": op, "key": key, "value": value ?? ""]
+        guard let limit = try core("sync.study-access", input) as? Int else { throw Failure.disallowed }
         switch op {
-        case "identity": return account
         case "get":
-            guard readable(key) else { throw Failure.disallowed }
-            guard let fetched = try await client.getBounded(key: key, maxBytes: 16 << 20) else { return NSNull() }
+            guard let fetched = try await client.getBounded(key: key, maxBytes: limit) else { return NSNull() }
             return fetched.body.base64EncodedString()
         case "list":
-            guard key == Self.notes || key == Self.events else { throw Failure.disallowed }
-            let since = value?.isEmpty == false ? value : nil
-            if let since {
-                guard since.utf8.count <= 40,
-                      (try? Date.ISO8601FormatStyle().parse(since)) != nil ||
-                      (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(since)) != nil
-                else { throw Failure.disallowed }
-            }
-            return try await listing(key, since: since, client)
+            return try await listing(key, since: value?.isEmpty == false ? value : nil, client)
         case "put":
+            guard let value else { throw Failure.disallowed }
             if key == duplicates {
-                guard let value, value == "true" || value == "false" else { throw Failure.disallowed }
-                _ = try await client.put(key: key, contentType: "application/json", body: Data(value.utf8))
+                let data = Data(value.utf8)
+                let receipt = try await client.put(key: key, contentType: "application/json", body: data)
+                try await verify(receipt, key: key, data: data, client: client)
                 return true
-            }
-            guard key.hasPrefix(Self.events), let value, value.utf8.count <= 8192,
-                  let uuid = UUID(uuidString: String(key.dropFirst(Self.events.count))),
-                  key == Self.events + uuid.uuidString.lowercased(),
-                  (try? JSONSerialization.jsonObject(with: Data(value.utf8))) is [String: Any] else {
-                throw Failure.disallowed
             }
             let data = Data(value.utf8)
             do {
                 let receipt = try await client.put(key: key, contentType: "application/json", body: data, condition: .absent)
-                let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                if receipt.key != key || receipt.etag != "sha256:" + hash {
-                    guard try await client.getBounded(key: key, maxBytes: 8192)?.body == data else {
-                        throw HttpSyncError("Could not confirm the saved review.")
-                    }
-                }
+                try await verify(receipt, key: key, data: data, client: client)
             } catch let error as HttpSyncError where error.statusCode == 409 || error.statusCode == 412 {
-                guard try await client.getBounded(key: key, maxBytes: 8192)?.body == data else { throw error }
+                guard try await client.getBounded(key: key, maxBytes: limit)?.body == data else { throw error }
             }
             return true
         default: throw Failure.disallowed
+        }
+    }
+
+    // The native preference cache can change as soon as the bridge returns. Treat
+    // an opaque receipt as success only after reading back exactly what we sent.
+    private static func verify(_ receipt: HttpSyncKvWriteResponse, key: String, data: Data,
+                               client: HttpSyncKvTransport) async throws {
+        guard receipt.key == key, receipt.size == nil || receipt.size == data.count else {
+            throw HttpSyncError("Invalid Study receipt.")
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if let tag = receipt.etag,
+           [digest, "sha256:" + digest, "\"\(digest)\"", "\"sha256:\(digest)\""].contains(tag) { return }
+        guard try await client.getBounded(key: key, maxBytes: data.count)?.body == data else {
+            throw HttpSyncError("Could not confirm the saved Study change.")
         }
     }
 
@@ -182,11 +171,11 @@ actor StudyOutbox {
 
     nonisolated struct Status: Equatable, Sendable {
         var pending = 0
+        var conflicts = 0
+        var failed = 0
         var duplicates: [Conflict] = []
         var conflictWords: [String] { duplicates.map(\.word) }
         var failedWords: [String] = []
-        var conflicts: Int { duplicates.count }
-        var failed: Int { failedWords.count }
     }
 
     private let root: URL
@@ -222,18 +211,32 @@ actor StudyOutbox {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    // Only decode the labels the UI shows. A card may contain megabytes of
+    // base64 media. An unreadable journal entry must not consume a menu slot.
+    private nonisolated struct Preview: Decodable {
+        let word: String
+        let sentence: String
+    }
+
     func status(account: String) -> Status {
+        let limit = 3
         var result = Status()
         for file in files(account) {
-            switch file.pathExtension {
-            case "pending": result.pending += 1
-            case "conflict":
-                let note = try? read(file)
-                result.duplicates.append(Conflict(id: file.lastPathComponent, word: note?.word ?? "",
-                                                  sentence: String((note?.sentence ?? "").prefix(160))))
-            default: result.failedWords.append((try? read(file).word) ?? "")
+            if file.pathExtension == "pending" { result.pending += 1; continue }
+            let conflict = file.pathExtension == "conflict"
+            if conflict { result.conflicts += 1 } else { result.failed += 1 }
+            let shown = conflict ? result.duplicates.count : result.failedWords.count
+            guard shown < limit,
+                  let note = try? JSONDecoder().decode(Preview.self, from: verifiedData(file)) else { continue }
+            if conflict {
+                result.duplicates.append(Conflict(id: file.lastPathComponent, word: note.word,
+                                                  sentence: String(note.sentence.prefix(160))))
+            } else {
+                result.failedWords.append(note.word)
             }
         }
+        // Retain the UI's "Unknown word" fallback when no readable label is available.
+        if result.failed > 0 && result.failedWords.isEmpty { result.failedWords = [""] }
         return result
     }
 
@@ -263,14 +266,18 @@ actor StudyOutbox {
         return file
     }
 
-    private func read(_ file: URL) throws -> StudyNote {
+    private func verifiedData(_ file: URL) throws -> Data {
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard (1...(4 << 20)).contains(size) else { throw StudySync.Failure.tooLarge }
         let data = try Data(contentsOf: file)
         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard file.lastPathComponent.split(separator: ".").first?.hasSuffix("-" + hash) == true
         else { throw StudySync.Failure.disallowed }
-        return try JSONDecoder().decode(StudyNote.self, from: data)
+        return data
+    }
+
+    private func read(_ file: URL) throws -> StudyNote {
+        try JSONDecoder().decode(StudyNote.self, from: verifiedData(file))
     }
 
     // The first rename journals the chosen server ID *before* the conditional
@@ -292,22 +299,31 @@ actor StudyOutbox {
                         isCurrent: @escaping @Sendable () async -> Bool) async throws {
         let stem = file.deletingPathExtension()
         let attempted = stem.pathExtension
-        if !attempted.isEmpty {
-            guard attempted.count == 64, attempted.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
-            else { throw StudySync.Failure.disallowed }
-            if let prior = try await client.getBounded(key: StudySync.notes + attempted, maxBytes: 16 << 20) {
-                if (try? JSONDecoder().decode(StudyNote.self, from: prior.body)) == note.withID(attempted) { return }
-                if attempted != note.id || !allowed { throw StudySync.Failure.duplicate }
-            }
-            if attempted != note.id {
+        let candidate = attempted.isEmpty ? note.id : attempted
+        guard candidate.count == 64, candidate.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { throw StudySync.Failure.disallowed }
+
+        // Legacy servers may ignore If-None-Match. Check the chosen key once,
+        // retaining the conditional PUT to guard races on current servers.
+        // A journaled write may already have succeeded before a policy change.
+        var occupied = false
+        if attempted.isEmpty { occupied = try await imported(account, client).contains(note.id) }
+        if !occupied {
+            if let prior = try await client.getBounded(key: StudySync.notes + candidate, maxBytes: 16 << 20) {
+                if (try? JSONDecoder().decode(StudyNote.self, from: prior.body)) == note.withID(candidate) { return }
+                guard candidate == note.id else { throw StudySync.Failure.duplicate }
+                occupied = true
+            } else if candidate != note.id {
                 guard allowed else { throw StudySync.Failure.duplicate }
-                try await note.withID(attempted).save(using: client, allowDuplicates: true, isCurrent: isCurrent)
+                try await note.withID(candidate).save(using: client, allowDuplicates: true, isCurrent: isCurrent)
                 return
+            } else if !attempted.isEmpty {
+                occupied = try await imported(account, client).contains(note.id)
             }
         }
 
         let base = attempted.isEmpty ? stem : stem.deletingPathExtension()
-        if try await !imported(account, client).contains(note.id) {
+        if !occupied {
             file = try move(file, to: base.appendingPathExtension(note.id).appendingPathExtension("pending"))
             do {
                 try await note.save(using: client, isCurrent: isCurrent)
