@@ -309,3 +309,47 @@ test('unbury is atomic, works offline and survives a second device sync with dec
  assert.equal(queue(model,model.decks[0],epoch+5).fresh,2)
  assert.equal(queue(model,model.decks[0],epoch+5).buried,0)
 })
+
+test('Book Sync order is account-local, offline and applied to fresh cards before limits, never grades',async()=>{
+ const s=server(),doc=fixture()
+ doc.decks[0].options.newLimit=1
+ s.publish(doc)
+ const account=randomUUID()
+ const store=await connect(s.rpc(account))
+ const top=data=>{
+   const m=reconstruct(data.doc,data.notes,data.events,epoch)
+   return queue(m,m.decks[0],epoch).next[0]?.id
+ }
+ assert.equal(top(await store.sync()),'a')
+ const key='study/v1/new-order'
+ s.files.set(key,Buffer.from(JSON.stringify({v:1,deck:'mined',ids:['c','b','a']})))
+ const sorted=await store.sync()
+ assert.equal(top(sorted),'b')
+ assert.equal(sorted.doc.cards[0].position,1)
+ assert.equal(sorted.events.length,0)
+ assert.equal(sorted.pending,0)
+ s.disconnect()
+ const reopen=await connect(s.rpc(account))
+ assert.equal(top(await reopen.snapshot()),'b')
+ const other=await connect(s.rpc(randomUUID()))
+ assert.equal((await other.snapshot()).doc.newOrder,undefined)
+ s.reconnect()
+ s.files.set(key,Buffer.from('{'))
+ assert.equal(top(await reopen.sync()),'b')
+ s.files.delete(key)
+ assert.equal(top(await store.sync()),'a')
+ store.close();reopen.close();other.close()
+})
+test('priority leaves reviews and unrelated decks untouched and works for newly mined words',()=>{
+ const doc=fixture()
+ doc.cards[0].state=2
+ doc.cards[0].reps=1
+ doc.cards.push({id:'d',deckId:'mined',state:0,position:1,reps:1})
+ const note={v:1,id:'b'.repeat(64),created:epoch,word:'閉める',fields:{},media:[]}
+ const ranked=()=>queue(reconstruct(doc,[note],[],epoch),reconstruct(doc,[],[],epoch).decks[0],epoch).next.map(c=>c.id)
+ const before=ranked()
+ doc.newOrder={v:1,deck:'different',ids:['m-'+note.id,'a']}
+ assert.deepEqual(ranked(),before)
+ doc.newOrder.deck='mined'
+ assert.deepEqual(ranked(),before.map(id=>id==='b'?'m-'+note.id:id==='m-'+note.id?'b':id))
+})

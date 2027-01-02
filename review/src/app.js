@@ -1,3 +1,4 @@
+import {preview} from './preview.js'
 import {connect,request} from './store.js'
 import {day,reconstruct,queue,nextReview,gradeEvent,event,undoable} from './engine.js'
 import {el,cardView} from './cards.js'
@@ -405,6 +406,9 @@ async function refresh(){
  })()
  return syncing
 }
+if(location.hash==='#preview'||document.querySelector('meta[name="seiun-mode"][content="preview"]')){
+ preview(main)
+}else{
 // Keep the report action available even if Study cannot connect to Book Sync.
 if(globalThis.SeiunCards){
  const menu=el('dialog'),more=button('⋮',()=>{
@@ -472,3 +476,4 @@ setInterval(()=>{if(!document.hidden&&model&&!locked&&!syncing)refresh()},90000)
 screen('loading','Decks')
 main.append(el('p','status','Opening your decks…'))
 refresh()
+}

@@ -224,14 +224,37 @@ export async function connect(transport=request){
    if(total)for(const key of await db.getAllKeys('data'))hashes.delete(key)
    return {total,missing:[...hashes]}
  }
+ // Optional, read-only server order. Never stall grading on malformed ranking data.
+ async function syncOrder(){
+   const previous=await db.get('meta','newOrder')
+   let order
+   try{
+     const raw=await get('new-order')
+     if(raw){
+       if(raw.length>512*1024)return
+       order=JSON.parse(strFromU8(raw))
+       if(order.v!==1||typeof order.deck!=='string'||!Array.isArray(order.ids)||
+          order.ids.some(id=>typeof id!=='string'||id.length>80)||new Set(order.ids).size!==order.ids.length)return
+     }
+   }catch{return}
+   const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
+   if(equal(previous,order))return
+   const tx=db.transaction('meta','readwrite')
+   if(equal(await tx.store.get('newOrder'),previous)){
+     if(order)await tx.store.put(order,'newOrder')
+     else await tx.store.delete('newOrder')
+   }
+   await tx.done
+ }
  async function snapshot(){
     await readCollection()
-    return {offline:await offlineFiles(),duplicates:(await db.get('meta','duplicates'))===true,doc:doc||blank(),notes:await db.getAll('notes'),events:await db.getAll('events'),pending:await db.count('outbox')}
+    const newOrder=await db.get('meta','newOrder')
+    return {offline:await offlineFiles(),duplicates:(await db.get('meta','duplicates'))===true,doc:newOrder?{...(doc||blank()),newOrder}:(doc||blank()),notes:await db.getAll('notes'),events:await db.getAll('events'),pending:await db.count('outbox')}
  }
  return {record,flush,snapshot,media,setDuplicates,close:()=>db.close(),async sync(){
     await flush()
     await syncRoot()
-    await finishAll([pull('notes'),pull('events'),syncDuplicates()])
+    await finishAll([pull('notes'),pull('events'),syncDuplicates(),syncOrder()])
     return snapshot()
  },async offline(onProgress){
     const {total,missing}=await offlineFiles()

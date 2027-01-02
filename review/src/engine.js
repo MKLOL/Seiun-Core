@@ -200,7 +200,9 @@ export function reconstruct(collection,notes,events,now=Date.now()){
  const days=new Map(decks.map(d=>[d.options.rollover,day(now,d.options.rollover)]))
  const offset=new Date(now).getTimezoneOffset()
  const expired=()=>new Date().getTimezoneOffset()!==offset||[...days].some(([hour,date])=>day(Date.now(),hour)!==date)
- return {cards,decks,prefs,accepted,conflicts,apply,action,expired}
+ const order=collection.newOrder
+ const newRank=order&&Array.isArray(order.ids)?new Map(order.ids.map((id,i)=>[id,i])):null
+ return {cards,decks,prefs,accepted,conflicts,apply,action,expired,newRank,rankedDeck:order?.deck}
 }
 
 // Merge evenly spaced positions in each queue, preferring reviews on ties.
@@ -226,6 +228,15 @@ function shuffleKey(date,id){
  return (n^(n>>>16))>>>0
 }
 
+// Preserve every slot outside the ranked deck, including reset cards that
+// have already been studied. Unknown words retain their relative order.
+function prioritize(fresh,{newRank,rankedDeck}){
+ if(!newRank?.size)return fresh
+ const eligible=c=>c.deckId===rankedDeck&&!c.reps
+ const ranked=fresh.filter(eligible).sort((a,b)=>(newRank.get(a.id)??Infinity)-(newRank.get(b.id)??Infinity))
+ let cursor=0
+ return fresh.map(c=>eligible(c)?ranked[cursor++]:c)
+}
 export function queue(model,d,now=Date.now()){
  const o=d.options,current=day(now,o.rollover)
  const members=new Map(model.decks.filter(deck=>deck.ancestorIds.includes(d.id)).map(deck=>[deck.id,deck]))
@@ -287,9 +298,10 @@ export function queue(model,d,now=Date.now()){
  for(const c of today)if(c.noteId)seen.add(c.noteId)
  const across=learning.filter(c=>interday(c)&&c.due<=now).filter(take)
  const rv=live.filter(c=>c.state===2&&c.due<=now).sort((a,b)=>reviewOrder(a,b)||shuffle(a,b)).filter(take)
- const fresh=live.filter(c=>c.state===0).sort(gather[o.newGatherPriority]??gather[0]).filter(take)
+ const gathered=live.filter(c=>c.state===0).sort(gather[o.newGatherPriority]??gather[0])
+ let fresh=prioritize(gathered,model).filter(take)
  const order=display[o.newSortOrder??0]
- if(order)fresh.sort(order)
+ if(order)fresh=prioritize(fresh.sort(order),model)
  const reviews=mix(rv,across,o.interdayLearningMix,d.reviewUsed-d.interdayUsed,d.interdayUsed)
  const ready=today.filter(c=>c.due<=now)
  const next=ready.concat(mix(reviews,fresh,o.newMix,d.reviewUsed,d.newUsed))

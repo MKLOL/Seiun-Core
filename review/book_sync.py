@@ -4,7 +4,7 @@ from pathlib import Path
 
 API='https://seiun.moe/api/book_sync/v1/'
 PREFIX='study/v1/'
-READ=r'study/v1/(manifest|known|duplicates|data/[a-f0-9]{64}|notes/[a-f0-9]{64}|events/[a-f0-9-]{36})'
+READ=r'study/v1/(manifest|known|duplicates|new-order|data/[a-f0-9]{64}|notes/[a-f0-9]{64}|events/[a-f0-9-]{36})'
 EVENT=r'study/v1/events/[a-f0-9-]{36}'
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -50,6 +50,7 @@ class Client:
         return self.fetch('kv/'+key)
 
     def put(self,key,value):
+        if key==PREFIX+"new-order":raise ValueError("Read only")
         if not re.fullmatch(READ,key):raise ValueError('Invalid key')
         try:
             receipt=json.loads(self.fetch('kv/'+key,value))

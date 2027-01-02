@@ -28,6 +28,7 @@ internal class StudyBridge(private val transport: HttpSyncKvTransport, private v
         "get" -> {
             val max = when {
                 key == DUPLICATES -> 5
+                key == PREFIX + "new-order" -> 512 * 1024
                 key == PREFIX + "manifest" -> 256 * 1024
                 partKey.matches(key) -> 1024 * 1024
                 noteKey.matches(key) -> CoreStudyNote.MAX
