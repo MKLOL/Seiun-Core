@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package moe.sui.booksync
+
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import moe.sui.anki.StudyNote as CoreStudyNote
+import org.json.JSONArray
+import org.json.JSONObject
+
+private const val PREFIX = "study/v1/"
+private const val DUPLICATES = "study/v1/duplicates"
+private val preferenceRevision = AtomicLong()
+private val eventKey = Regex("study/v1/events/[a-f0-9-]{36}")
+private val noteKey = Regex("study/v1/notes/[a-f0-9]{64}")
+private val partKey = Regex("study/v1/data/[a-f0-9]{64}")
+
+/** Only this page's namespace crosses the bridge. No endpoint, token or generic KV access. */
+internal class StudyBridge(private val transport: HttpSyncKvTransport, private val account: String) {
+    suspend fun run(op: String, key: String, value: String): Any = when (op) {
+        "identity" -> account
+        "get" -> {
+            val max = when {
+                key == DUPLICATES -> 5
+                key == PREFIX + "manifest" -> 256 * 1024
+                partKey.matches(key) -> 1024 * 1024
+                noteKey.matches(key) -> 16 * 1024 * 1024
+                eventKey.matches(key) -> 8192
+                else -> error("Invalid resource")
+            }
+            transport.getBounded(key, max)?.body?.let {
+                if (key == DUPLICATES) it.decodeToString().toBooleanStrict()
+                Base64.getEncoder().encodeToString(it)
+            } ?: JSONObject.NULL
+        }
+        "list" -> {
+            require(key == PREFIX + "notes/" || key == PREFIX + "events/")
+            val result = JSONArray()
+            var cursor: String? = null
+            do {
+                val page = transport.list(
+                    prefix = key, since = value.takeIf { it.isNotBlank() }, cursor = cursor, limit = 1000,
+                )
+                for (row in page.keys) {
+                    require(row.key.startsWith(key))
+                    result.put(JSONObject().put("key", row.key).put("etag", row.etag)
+                        .put("lastModified", row.lastModified))
+                }
+                val previous = cursor
+                cursor = if (page.truncated) requireNotNull(page.nextCursor).also {
+                    require(it.isNotEmpty() && (previous == null || it > previous))
+                } else null
+            } while (cursor != null)
+            result
+        }
+        "put" -> {
+            val bytes = value.toByteArray()
+            if (key == DUPLICATES) {
+                value.toBooleanStrict() // no strings, numbers or JSON objects
+            } else {
+                require(eventKey.matches(key) && bytes.size <= 8192)
+                val event = JSONObject(value)
+                require(event.getInt("v") == 1 && event.getString("id") == key.substringAfterLast('/'))
+                require(event.getString("type") in setOf("rate", "undo", "suspend", "bury", "settings"))
+            }
+            val receipt = transport.put(key, "application/json", bytes)
+            verifyStudyWrite(transport, key, bytes, receipt)
+            if (key == DUPLICATES) preferenceRevision.incrementAndGet()
+            true
+        }
+        else -> error("Unsupported operation")
+    }
+}
+
+internal fun studyNoteId(word: String): String {
+    require(word.isNotBlank())
+    return CoreStudyNote.id(word)
+}
+
+@Serializable
+internal data class StudyAttachment(val name: String, val mime: String, val data: String)
+
+@Serializable
+internal data class StudyRecord(
+    val v: Int, val id: String, val created: Long, val deck: String, val model: String,
+    val source: String, val word: String, val reading: String, val meaning: String, val sentence: String,
+    val fields: Map<String, String>, val media: List<StudyAttachment>,
+) {
+    // One explicit Add owns one destination, even if its acknowledgement is lost.
+    @kotlinx.serialization.Transient
+    internal var destination: String? = null
+}
+
+internal const val STUDY_PICTURE_BYTES = 512 * 1024
+internal const val STUDY_SOUND_BYTES = 640 * 1024
+internal const val STUDY_NOTE_BYTES = 2 * 1024 * 1024
+
+internal class DuplicateStudyWord : Exception()
+
+private suspend fun verifyStudyWrite(
+    client: HttpSyncKvTransport, key: String, body: ByteArray, receipt: HttpSyncKvWriteResponse,
+) {
+    check(receipt.key == key && receipt.size == body.size.toLong())
+    if (receipt.etag.removeSurrounding("\"").removePrefix("sha256:") != CoreStudyNote.hash(body)) {
+        check(client.getBounded(key, body.size)?.body?.contentEquals(body) == true)
+    }
+}
+
+/** The popup's advisory duplicate check shares one listing per account. Creation is always conditional. */
+internal class BookSyncMining {
+    private val mutex = Mutex()
+    private val saveLock = Mutex()
+    private var account: String? = null
+    private var expires = 0L
+    private var ids = mutableSetOf<String>()
+    private var permissionExpiry = 0L
+    private var permissionRevision = -1L
+    private var allowDuplicates = false
+
+    private suspend fun readPermission(client: HttpSyncKvTransport): Boolean =
+        client.getBounded(DUPLICATES, 5)?.body?.decodeToString()?.toBooleanStrict() ?: false
+
+    private suspend fun imported(client: HttpSyncKvTransport): Set<String> =
+        client.getBounded("study/v1/known", 8 * 1024 * 1024)?.let { Json.decodeFromString<Set<String>>(it.body.decodeToString()) }.orEmpty()
+
+    suspend fun isDuplicate(client: HttpSyncKvTransport, word: String): Boolean = mutex.withLock {
+        val now = System.nanoTime()
+        if (account == null || account != client.cacheIdentity || now >= expires) {
+            val updated = imported(client).toMutableSet()
+            var cursor: String? = null
+            val cursors = mutableSetOf<String>()
+            do {
+                val page = client.list(prefix = NOTE_PREFIX, cursor = cursor)
+                page.keys.forEach { updated.add(it.key.removePrefix(NOTE_PREFIX)) }
+                cursor = if (page.truncated) requireNotNull(page.nextCursor).also { check(cursors.add(it)) } else null
+            } while (cursor != null)
+            ids = updated
+            permissionRevision = -1L
+            account = client.cacheIdentity
+            expires = now + 120_000_000_000L
+        }
+        if (studyNoteId(word) !in ids) return@withLock false
+        val revision = preferenceRevision.get()
+        if (now >= permissionExpiry || revision != permissionRevision) {
+            allowDuplicates = readPermission(client)
+            permissionRevision = revision
+            permissionExpiry = now + 10_000_000_000L
+        }
+        !allowDuplicates
+    }
+
+    suspend fun save(
+        client: HttpSyncKvTransport, note: StudyRecord, beforeUpload: (String) -> Unit = {},
+    ) = saveLock.withLock {
+        require(note.id == studyNoteId(note.word) && note.v == 1)
+        // Always re-read the account preference for a save. The popup cache is advisory.
+        val allowed = readPermission(client)
+        val destination = note.destination ?: run {
+            val exists = note.id in imported(client) ||
+                client.getBounded(NOTE_PREFIX + note.id, CoreStudyNote.MAX) != null
+            if (exists && !allowed) {
+                remember(client, note.id)
+                throw DuplicateStudyWord()
+            }
+            if (exists) CoreStudyNote.hash(UUID.randomUUID().toString().toByteArray()) else note.id
+        }
+        require(noteKey.matches(NOTE_PREFIX + destination))
+        val body = Json.encodeToString(note.copy(id = destination)).toByteArray()
+        require(body.size <= STUDY_NOTE_BYTES)
+        val key = NOTE_PREFIX + destination
+        // Guard old servers too. Never reroll a random destination after an uncertain upload.
+        if (destination != note.id || note.destination != null) {
+            val prior = client.getBounded(key, STUDY_NOTE_BYTES)
+            if (prior != null) {
+                if (prior.body.contentEquals(body)) {
+                    remember(client, note.id)
+                    return@withLock
+                }
+                throw DuplicateStudyWord()
+            }
+        }
+        // A lost acknowledgement is accepted even if the preference changed afterwards.
+        // If it wasn't delivered, both the latest duplicate policy and imports still apply.
+        if (!allowed && (destination != note.id || (note.destination != null && note.id in imported(client)))) {
+            throw DuplicateStudyWord()
+        }
+        beforeUpload(destination)
+        note.destination = destination
+        try {
+            val receipt = client.putIfUnchanged(key, "application/json", body, expectedEtag = null)
+            verifyStudyWrite(client, key, body, receipt)
+        } catch (e: HttpSyncException) {
+            if (e.httpCode == 412) {
+                remember(client, note.id)
+                if (client.getBounded(key, STUDY_NOTE_BYTES)?.body?.contentEquals(body) == true) return@withLock
+                throw DuplicateStudyWord()
+            }
+            throw e
+        }
+        remember(client, note.id)
+    }
+
+    private suspend fun remember(client: HttpSyncKvTransport, id: String) {
+        mutex.withLock { if (account == client.cacheIdentity) ids.add(id) }
+    }
+
+    private companion object {
+        const val NOTE_PREFIX = "study/v1/notes/"
+    }
+}
