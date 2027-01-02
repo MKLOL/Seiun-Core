@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+package moe.sui.anki;
+
+import moe.sui.booksync.BookSyncHttp;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/** One Book Sync record owns the fields and all media. Shared by the handheld and Mac readers. */
+public final class StudyNote {
+    private static final String API = "https://seiun.moe/api/book_sync/v1/kv/study/v1/";
+    public static final int MAX = 16 * 1024 * 1024;
+    private static final String RETRY = "Could not verify the Book Sync card. Check your connection and retry.";
+    private static final String TOO_LARGE = "This card is too large for Book Sync.";
+    private static final String SIGN_IN = "Reconnect Book Sync in settings and retry.";
+    private final String id;
+    private final JSONObject note;
+    private final JSONObject fields;
+    private final JSONArray media = new JSONArray();
+
+    /** Platform-specific because Android 21 through 25 do not have java.util.Base64. */
+    @FunctionalInterface public interface Encoder { String encode(byte[] bytes); }
+
+    public static String normalize(String word) {
+        return Normalizer.normalize(word.replaceAll("^[\\s\\p{Z}]+|[\\s\\p{Z}]+$", ""), Normalizer.Form.NFC);
+    }
+
+    public static String id(String word) {
+        return hash(normalize(word).getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static String hash(byte[] bytes) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder out = new StringBuilder(64);
+            for (byte b : digest) out.append(Character.forDigit((b & 255) >>> 4, 16))
+                    .append(Character.forDigit(b & 15, 16));
+            return out.toString();
+        } catch (NoSuchAlgorithmException missing) { throw new AssertionError(missing); }
+    }
+
+    public String id() { return id; }
+    public JSONObject json() { return note; }
+
+    /** Named fields stay mutable while the caller maps media tags into custom templates. */
+    public StudyNote(String source, String deck, String model, String word, String reading, String meaning,
+                     String sentence, JSONObject fields) throws JSONException, IOException {
+        word = normalize(word);
+        if (word.isEmpty()) throw new IOException("Choose a word before adding a card.");
+        this.fields = fields;
+        id = hash(word.getBytes(StandardCharsets.UTF_8));
+        note = new JSONObject().put("v", 1).put("id", id).put("created", System.currentTimeMillis())
+                .put("deck", deck).put("model", model).put("source", source).put("word", word)
+                .put("reading", reading == null ? "" : reading).put("meaning", meaning).put("sentence", sentence)
+                .put("fields", fields).put("media", media);
+    }
+
+    public static String meaning(List<String> definitions) {
+        StringBuilder value = new StringBuilder();
+        for (String definition : definitions) {
+            if (value.length() != 0) value.append("; ");
+            value.append(definition);
+        }
+        return value.toString();
+    }
+
+    public void attach(File file, boolean audio, Encoder encoder) throws IOException, JSONException {
+        if (file == null) return;
+        try (InputStream input = new FileInputStream(file)) {
+            attach(BookSyncHttp.readLimited(input, 2 * 1024 * 1024), audio, encoder);
+        }
+    }
+
+    public void attach(byte[] bytes, boolean audio, Encoder encoder) throws IOException, JSONException {
+        if (audio ? bytes.length < 8 || !new String(bytes, 4, 4, StandardCharsets.US_ASCII).equals("ftyp")
+                : bytes.length < 3 || (bytes[0] & 255) != 255 || (bytes[1] & 255) != 216 || (bytes[2] & 255) != 255) throw new IOException("Invalid card attachment.");
+        if (bytes.length > 2 * 1024 * 1024) throw new IOException(TOO_LARGE);
+        String name = "Seiun-" + hash(bytes) + (audio ? ".m4a" : ".jpg");
+        fields.put(audio ? "SentenceAudio" : "Picture", audio ? "[sound:" + name + "]" : "<img src=\"" + name + "\">");
+        addMedia(name, audio ? "audio/mp4" : "image/jpeg", encoder.encode(bytes));
+    }
+
+    /** Use this for existing field tags. The data is raw Base64, without a data URI prefix. */
+    public void addMedia(String name, String mime, String base64) throws JSONException, IOException {
+        if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\") ||
+                name.equals(".") || name.equals("..") || mime == null || mime.isEmpty() ||
+                base64 == null || base64.isEmpty() || base64.startsWith("data:"))
+            throw new IOException("Invalid card attachment.");
+        if (base64.length() > MAX) throw new IOException(TOO_LARGE);
+        media.put(new JSONObject().put("name", name).put("mime", mime).put("data", base64));
+    }
+
+    private static HttpURLConnection open(String token, String method, String path) throws IOException {
+        Map<String,String> headers = new HashMap<>();
+        headers.put("Authorization", "Bearer " + token);
+        headers.put("Accept-Encoding", "identity");
+        return BookSyncHttp.open(new URL(API + path), method, headers, 12000, 30000);
+    }
+
+    private static IOException failure(int status) {
+        return new IOException(status == 401 || status == 403 ? SIGN_IN : status == 413 ? TOO_LARGE : RETRY);
+    }
+
+    // The imported expression list can be large. Reuse it only after revalidation for this token.
+    private static final class Known {
+        final String scope, etag;
+        final Set<String> ids;
+        Known(String scope, String etag, Set<String> ids) {
+            this.scope = scope;
+            this.etag = etag;
+            this.ids = ids;
+        }
+    }
+    private static volatile Known known;
+
+    private boolean imported(String token) throws IOException, JSONException {
+        String scope = hash(token.getBytes(StandardCharsets.UTF_8));
+        Known previous = known;
+        HttpURLConnection c = open(token, "GET", "known");
+        try {
+            boolean cached = previous != null && previous.scope.equals(scope);
+            if (cached) c.setRequestProperty("If-None-Match", previous.etag);
+            int status = c.getResponseCode();
+            if (status == 404) return false;
+            if (status == 304 && cached) return previous.ids.contains(id);
+            if (status != 200) throw failure(status);
+            byte[] bytes;
+            try (InputStream input = c.getInputStream()) { bytes = BookSyncHttp.readLimited(input, MAX); }
+            JSONArray list = new JSONArray(new String(bytes, StandardCharsets.UTF_8));
+            Set<String> ids = new HashSet<>();
+            for (int i = 0; i < list.length(); ++i) {
+                String entry = list.getString(i);
+                if (entry.length() != 64) throw new IOException(RETRY);
+                for (int j = 0; j < entry.length(); ++j) {
+                    char ch = entry.charAt(j);
+                    if ((ch < '0' || ch > '9') && (ch < 'a' || ch > 'f')) throw new IOException(RETRY);
+                }
+                ids.add(entry);
+            }
+            String etag = c.getHeaderField("ETag");
+            String digest = "sha256:" + hash(bytes);
+            if (digest.equals(etag) || ('"'+digest+'"').equals(etag)) known = new Known(scope, etag, ids);
+            return ids.contains(id);
+        } finally { c.disconnect(); }
+    }
+
+    /**
+     * Blocking network call. Returns false for a duplicate. Older KV servers ignore
+     * If-None-Match on writes, so check the current record first as well.
+     */
+    public boolean send(String token) throws IOException, JSONException {
+        if (token == null || token.length() > 1024 || !token.matches("[!-~]+")) throw new IOException(SIGN_IN);
+        if (imported(token)) return false;
+        String suffix = "notes/" + id;
+        HttpURLConnection check = open(token, "GET", suffix);
+        try {
+            int status = check.getResponseCode();
+            if (status == 200) return false;
+            if (status != 404) throw failure(status);
+        } finally { check.disconnect(); }
+        byte[] bytes = note.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX) throw new IOException(TOO_LARGE);
+        HttpURLConnection put = open(token, "PUT", suffix);
+        try {
+            put.setDoOutput(true);
+            put.setRequestProperty("If-None-Match", "*");
+            put.setRequestProperty("Content-Type", "application/json");
+            put.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream out = put.getOutputStream()) { out.write(bytes); }
+            int status = put.getResponseCode();
+            if (status == 409 || status == 412) return false;
+            if (status != 200) throw failure(status);
+            try (InputStream input = put.getInputStream()) {
+                JSONObject receipt = new JSONObject(new String(BookSyncHttp.readLimited(input, 65536), StandardCharsets.UTF_8));
+                if (!("study/v1/" + suffix).equals(receipt.optString("key")) || receipt.optLong("size") != bytes.length
+                        || !("sha256:" + hash(bytes)).equals(receipt.optString("etag")))
+                    throw new IOException(RETRY);
+            }
+            return true;
+        } finally { put.disconnect(); }
+    }
+}
