@@ -192,6 +192,19 @@ if(path){
  await page.keyboard.press('Escape')
  await page.waitForFunction(()=>!document.querySelector('dialog').open)
  assert.deepEqual(await page.evaluate(()=>window.reports),[])
+ assert.equal(await page.locator('#settings').isVisible(),false)
+ await tap('More options')
+ await tap('Settings')
+ await page.locator('#duplicates').waitFor()
+ assert.equal(await page.locator('dialog').isVisible(),false)
+ await tap('More options')
+ assert.equal(await page.locator('#settings').isVisible(),false)
+ assert.equal(await page.locator('#report').isVisible(),true)
+ await page.keyboard.press('Escape')
+ await tap('Back')
+ await page.locator('.answer').waitFor()
+ assert.equal(await page.locator('.grade').count(),4)
+ assert.deepEqual(await page.evaluate(()=>window.reports),[])
  for(const [width,height] of [[320,640],[920,375],[1024,1366]]){
     await page.setViewportSize({width,height})
     assert.ok(await page.evaluate(()=>{
@@ -201,10 +214,12 @@ if(path){
          &&rect('#more').width>=44&&rect('#more').right<=innerWidth
     }))
     await tap('More options')
-    assert.ok(await page.locator('#report').evaluate(b=>{
-       const {left,right,top,bottom}=b.getBoundingClientRect()
-       return left>=0&&right<=innerWidth&&top>0&&bottom<=innerHeight&&document.elementFromPoint((left+right)/2,(top+bottom)/2)===b
-    }))
+    for(const id of ['#settings','#report']){
+       assert.ok(await page.locator(id).evaluate(b=>{
+          const {left,right,top,bottom,height}=b.getBoundingClientRect()
+          return left>=0&&right<=innerWidth&&top>0&&bottom<=innerHeight&&height>=48&&document.elementFromPoint((left+right)/2,(top+bottom)/2)===b
+       }))
+    }
     await page.keyboard.press('Escape')
  }
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)

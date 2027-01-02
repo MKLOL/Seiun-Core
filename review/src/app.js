@@ -587,11 +587,16 @@ if(globalThis.SeiunCards){
     }))
  })
  report.id='report'
- menu.append(report)
- $('settings').after(more,menu)
+ const preferences=$('settings')
+ preferences.after(more,menu)
+ menu.append(preferences,report)
 }
 $('undo').onclick=()=>{$('undo').blur();undo()}
-$('settings').onclick=()=>{if(model)settings()}
+$('settings').onclick=()=>{
+ if(!model)return
+ $('reportMenu')?.close()
+ settings()
+}
 sync.onclick=refresh
 // Use one navigation path for the header, Android system Back and Escape.
 globalThis.seiunStudyBack=()=>{
