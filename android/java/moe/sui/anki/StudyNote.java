@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /** One Book Sync record owns the fields and all media. Shared by the handheld and Mac readers. */
 public final class StudyNote {
@@ -31,7 +32,10 @@ public final class StudyNote {
     private static final String RETRY = "Could not verify the Book Sync card. Check your connection and retry.";
     private static final String TOO_LARGE = "This card is too large for Book Sync.";
     private static final String SIGN_IN = "Reconnect Book Sync in settings and retry.";
-    private final String id;
+    private final String expressionId;
+    private String id;
+    // Retain the pending receipt across a retry. A missing response does not prove a missing write.
+    private String pendingEtag;
     private final JSONObject note;
     private final JSONObject fields;
     private final JSONArray media = new JSONArray();
@@ -66,7 +70,7 @@ public final class StudyNote {
         word = normalize(word);
         if (word.isEmpty()) throw new IOException("Choose a word before adding a card.");
         this.fields = fields;
-        id = hash(word.getBytes(StandardCharsets.UTF_8));
+        expressionId = id = hash(word.getBytes(StandardCharsets.UTF_8));
         note = new JSONObject().put("v", 1).put("id", id).put("created", System.currentTimeMillis())
                 .put("deck", deck).put("model", model).put("source", source).put("word", word)
                 .put("reading", reading == null ? "" : reading).put("meaning", meaning).put("sentence", sentence)
@@ -162,18 +166,51 @@ public final class StudyNote {
         } finally { c.disconnect(); }
     }
 
+    /** Avoid a settings request on a new word. Fail closed for invalid or unavailable settings. */
+    private static boolean duplicatesAllowed(String token) throws IOException {
+        HttpURLConnection c = open(token, "GET", "duplicates");
+        try {
+            int status = c.getResponseCode();
+            if (status == 404) return false;
+            if (status != 200) throw failure(status);
+            try (InputStream input = c.getInputStream()) {
+                String setting = new String(BookSyncHttp.readLimited(input, 256), StandardCharsets.UTF_8).trim();
+                if ("true".equals(setting)) return true;
+                if ("false".equals(setting)) return false;
+                throw new IOException(RETRY);
+            }
+        } finally { c.disconnect(); }
+    }
+
     /**
      * Blocking network call. Returns false for a duplicate. Older KV servers ignore
-     * If-None-Match on writes, so check the current record first as well.
+     * If-None-Match on writes, so check each candidate key before uploading as well.
+     * Retrying this same instance reuses the chosen ID, including a permitted second copy.
      */
-    public boolean send(String token) throws IOException, JSONException {
+    public synchronized boolean send(String token) throws IOException, JSONException {
         if (token == null || token.length() > 1024 || !token.matches("[!-~]+")) throw new IOException(SIGN_IN);
-        if (imported(token)) return false;
+        if (id.equals(expressionId)) {
+            // Resolve an uncertain first write at its original key before considering a second copy.
+            if (pendingEtag != null) return create(token);
+            if (!imported(token) && create(token)) return true;
+            if (!duplicatesAllowed(token)) return false;
+            id = hash((expressionId + ":" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
+            note.put("id", id);
+        } else if (!duplicatesAllowed(token)) {
+            return false;
+        }
+        return create(token);
+    }
+
+    private boolean create(String token) throws IOException, JSONException {
         String suffix = "notes/" + id;
         HttpURLConnection check = open(token, "GET", suffix);
         try {
             int status = check.getResponseCode();
-            if (status == 200) return false;
+            if (status == 200) {
+                String etag = check.getHeaderField("ETag");
+                return pendingEtag != null && (pendingEtag.equals(etag) || ('"'+pendingEtag+'"').equals(etag));
+            }
             if (status != 404) throw failure(status);
         } finally { check.disconnect(); }
         byte[] bytes = note.toString().getBytes(StandardCharsets.UTF_8);
@@ -184,15 +221,18 @@ public final class StudyNote {
             put.setRequestProperty("If-None-Match", "*");
             put.setRequestProperty("Content-Type", "application/json");
             put.setFixedLengthStreamingMode(bytes.length);
+            pendingEtag = "sha256:" + hash(bytes);
             try (OutputStream out = put.getOutputStream()) { out.write(bytes); }
             int status = put.getResponseCode();
-            if (status == 409 || status == 412) return false;
+            if (status == 409 || status == 412) {
+                pendingEtag = null;
+                return false;
+            }
             if (status != 200) throw failure(status);
             try (InputStream input = put.getInputStream()) {
                 JSONObject receipt = new JSONObject(new String(BookSyncHttp.readLimited(input, 65536), StandardCharsets.UTF_8));
                 if (!("study/v1/" + suffix).equals(receipt.optString("key")) || receipt.optLong("size") != bytes.length
-                        || !("sha256:" + hash(bytes)).equals(receipt.optString("etag")))
-                    throw new IOException(RETRY);
+                        || !pendingEtag.equals(receipt.optString("etag"))) throw new IOException(RETRY);
             }
             return true;
         } finally { put.disconnect(); }
