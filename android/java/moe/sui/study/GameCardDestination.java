@@ -10,7 +10,7 @@ import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.TextView;
 
-import moe.sui.anki.StudyNote;
+import moe.sui.anki.GameStudyQueue;
 
 /** Local, per-login card destination shared by the two Android game readers. */
 @android.annotation.SuppressLint("ViewConstructor") // Programmatic only. The reader supplies the login provider.
@@ -24,11 +24,15 @@ public final class GameCardDestination extends RadioGroup {
     private static final String[] LABELS = {"Automatic (account default)", "AnkiDroid", "Book Sync"};
     private final Login login;
     private final RadioButton[] options = new RadioButton[MODES.length];
-    private final TextView title;
+    private final TextView title, queueStatus;
     private String account;
 
     private static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences("reader_card_destination", Context.MODE_PRIVATE);
+    }
+
+    static boolean automatic(Context context, String credential) {
+        return MODES[0].equals(prefs(context).getString(credential, MODES[0]));
     }
 
     public GameCardDestination(Context context, Login login, int textColor, boolean saveImmediately) {
@@ -49,6 +53,13 @@ public final class GameCardDestination extends RadioGroup {
             options[i] = option;
             addView(option);
         }
+        queueStatus = new TextView(context);
+        queueStatus.setTextColor(textColor);
+        queueStatus.setTextSize(15);
+        queueStatus.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        queueStatus.setMinHeight(Math.round(48 * getResources().getDisplayMetrics().density));
+        queueStatus.setOnClickListener(view -> GameCardDelivery.retryNow());
+        addView(queueStatus);
         refresh();
         if (saveImmediately) setOnCheckedChangeListener((group, id) -> save());
     }
@@ -57,6 +68,7 @@ public final class GameCardDestination extends RadioGroup {
         String current = login.credential(getContext());
         if (current.equals(account)) return;
         account = current;
+        queueStatus.setVisibility(GONE);
         title.setText(current.isEmpty() ? "Cards go to AnkiDroid. Connect Book Sync for more options."
                 : "Save cards to");
         String choice = prefs(getContext()).getString(account, MODES[0]);
@@ -68,10 +80,29 @@ public final class GameCardDestination extends RadioGroup {
         check(options[selected].getId());
     }
 
+    void status(String owner, GameStudyQueue.Status status) {
+        if (!owner.equals(account)) return;
+        if (status == null || status.empty()) {
+            queueStatus.setVisibility(GONE);
+            return;
+        }
+        String message = "On this device · " + status.pending + " queued";
+        if (status.conflicts > 0) message += " · " + status.conflicts + " duplicate";
+        if (status.failed > 0) message += " · " + status.failed + " failed";
+        if (status.pending + status.conflicts > 0) message += "  ·  Retry";
+        queueStatus.setText(message);
+        queueStatus.setVisibility(VISIBLE);
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        GameCardDelivery.show(this);
+    }
+
     @Override protected void onVisibilityChanged(View changed, int visibility) {
         super.onVisibilityChanged(changed, visibility);
         // Construction can dispatch visibility changes before all the choices exist.
-        if (account != null && visibility == VISIBLE) refresh();
+        if (account != null && visibility == VISIBLE) { refresh(); GameCardDelivery.show(this); }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -102,7 +133,7 @@ public final class GameCardDestination extends RadioGroup {
         Handler main = new Handler(Looper.getMainLooper());
         new Thread(() -> {
             try {
-                boolean bookSync = StudyNote.defaultBookSync(token.read(app));
+                boolean bookSync = GameCardDelivery.defaultBookSync(app, account, token);
                 main.post(() -> {
                     if (!account.equals(login.credential(app)) || !mode.equals(prefs(app).getString(account, MODES[0]))) {
                         result.resolved(false, "Card destination changed. Reopen this line and retry.");
