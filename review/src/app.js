@@ -54,7 +54,7 @@ function screen(name,title,previous){
  if(mode==='browse')rememberBrowse?.()
  if(name!==mode)announce('')
  mode=name
- if(name!=='review')footerTap=null
+ if(name!=='review')lastReviewTap=null
  refreshBrowse=null
  rememberBrowse=null
  main.replaceChildren()
@@ -191,15 +191,17 @@ function overview(id,start=false){
  main.append(block)
  bar.append(button('Browse',()=>browse(true),'secondary'),q.next.length?button('Study now',()=>overview(id,true),'primary'):button('Decks',home,'primary'))
 }
-// A second tap at the same spot can land on the control that just replaced
-// Show answer (or a grade). Don't delay the first tap or keyboard shortcuts.
-let footerTap
+// The next question can replace either the grades or the top actions
+// before the second tap arrives. Never delay the first tap or shortcuts.
+let lastReviewTap
 function reviewTap(run){
  return e=>{
     if(e.detail>0){
        const {clientX:x,clientY:y,timeStamp:t}=e
-       if(footerTap&&footerTap.answer!==flipped&&t-footerTap.t<240&&Math.hypot(x-footerTap.x,y-footerTap.y)<24)return
-       footerTap={x,y,t,answer:flipped}
+       const prior=lastReviewTap
+       if(prior&&(prior.answer!==flipped||prior.card!==showing.id)&&
+          t-prior.t<240&&Math.hypot(x-prior.x,y-prior.y)<24)return
+       lastReviewTap={x,y,t,answer:flipped,card:showing.id}
     }
     run()
  }
@@ -212,7 +214,9 @@ function study(c,answer=false,inspect=false,restoring=false){
  if(!inspect){
    const top=el('div','review-top')
    const selected=model.decks.find(deck=>deck.id===deckId)??d
-   top.append(counts(queue(model,selected),c),button('Bury',()=>change('bury'),'text'),button('Suspend',()=>change('suspend',{value:true}),'text'))
+   top.append(counts(queue(model,selected),c),
+      button('Bury',reviewTap(()=>change('bury')),'text'),
+      button('Suspend',reviewTap(()=>change('suspend',{value:true})),'text'))
    main.append(top)
  }
  const frame=el('section',answer?'side':'side question')
@@ -312,6 +316,8 @@ async function undo(){
     if((mode==='review'||mode==='overview')&&!browsing&&d&&d.ancestorIds.includes(deckId)){
        if((last.type==='rate'&&(c.head??null)!==(last.parent??null))||model.accepted.some(e=>e.id===last.id)||c.suspended||c.buriedUntil>=day(Date.now(),d.options.rollover))overview(deckId)
        else study(c)
+    }else if(mode==='review'&&browsing&&c&&showing?.id===c.id){
+       study(c,true,true)
     }else refreshScreen()
  }
 }
@@ -449,8 +455,13 @@ function settings(){
  main.append(section)
 }
 function refreshScreen(){
- if(mode==='home'||mode==='loading')home()
- else if(mode==='overview'&&document.activeElement?.tagName!=='SELECT')overview(deckId)
+ if(mode==='home'||mode==='loading'||mode==='overview'){
+    if(mode==='overview'&&document.activeElement?.tagName==='SELECT')return
+    const scroll=main.scrollTop,previous=mode
+    if(mode==='overview')overview(deckId)
+    else home()
+    if(mode===previous)main.scrollTop=scroll
+ }
  else if(mode==='browse')refreshBrowse()
  else if(mode==='settings'){
     for(const input of main.querySelectorAll('[data-preference]')){
@@ -468,6 +479,26 @@ function refreshScreen(){
        announce('That card changed on another device.')
     }
  }
+}
+// A large media pack can take minutes. Keep grades and manual sync available
+// throughout. Only the current collection may update its download status.
+let mediaDownload
+function cacheMedia(files,offline){
+ if(!model.cards.size||!files.missing.length){
+    mediaDownload=null
+    mediaMessage(model.cards.size?'Ready offline':'')
+    return
+ }
+ if(mediaDownload&&mediaDownload.version===files.version)return
+ mediaDownload=null
+ if(offline){mediaMessage('Some media is missing · Sync to finish');return}
+ const job=mediaDownload={version:files.version}
+ const current=()=>mediaDownload===job
+ const progress=message=>{if(current())mediaMessage(message)}
+ progress('Saving offline media…')
+ api.offline((n,total)=>progress('Saving offline media · '+Math.floor(100*n/total)+'%'),current)
+    .then(()=>progress('Ready offline'),()=>progress('Media incomplete · Tap Sync to retry'))
+    .finally(()=>{if(current())mediaDownload=null})
 }
 async function refresh(){
  if(syncing)return syncing
@@ -516,18 +547,7 @@ async function refresh(){
       if(!pushing||!data.pending)pending=data.pending
       deliveryStatus()
       refreshScreen()
-      if(failure==='offline'){
-         mediaMessage(data.offline.missing.length?'Some media is missing · Sync to finish':'Ready offline')
-         return
-      }
-      if(model.cards.size){
-        try{
-          if(data.offline.missing.length){
-             await api.offline((n,total)=>mediaMessage('Saving offline media · '+Math.floor(100*n/total)+'%'))
-          }
-          mediaMessage('Ready offline')
-        }catch{mediaMessage('Media incomplete · Check storage and tap Sync to retry')}
-      }else mediaMessage('')
+      cacheMedia(data.offline,failure==='offline')
     }catch{
       if(model){
          connection='partial'

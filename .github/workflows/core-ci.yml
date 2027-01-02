@@ -45,8 +45,9 @@ jobs:
 
   native:
     name: Apple builds and Java parity
-    runs-on: macos-26
-    timeout-minutes: 30
+    # The arm64 pool repeatedly timed out before a runner was assigned.
+    runs-on: macos-26-intel
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:

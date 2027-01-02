@@ -11,7 +11,7 @@ const noon=Date.UTC(2027,0,15,12),day=86400000
 const browser=await chromium.launch({channel:'chrome',headless:true,args:['--mute-audio','--disable-background-networking']})
 after(()=>browser.close())
 
-async function review(t,count=2,{decks=[{id:'d',name:'Japanese',options:{}}],put}={}){
+async function review(t,count=2,{decks=[{id:'d',name:'Japanese',options:{}}],put,get}={}){
  const page=await browser.newPage({viewport:{width:390,height:844},locale:'en-US',timezoneId:'UTC',serviceWorkers:'block'})
  const errors=[],failedReads=[]
  page.setDefaultTimeout(5000)
@@ -31,6 +31,7 @@ async function review(t,count=2,{decks=[{id:'d',name:'Japanese',options:{}}],put
    let result
    if(op==='identity')result='interactions'
    if(op==='get'){
+     if(get)await get(name)
      if(name.startsWith('notes/')){
        failedReads.push(name)
        return route.fulfill({status:503,body:''})
@@ -363,4 +364,97 @@ test('a partial sync still caches media for the next offline session',async t=>{
     const req=window.testDB.transaction('data').objectStore('data').getKey(key)
     req.onsuccess=()=>resolve(req.result)
  }),hash(image)),hash(image))
+})
+
+for(const action of ['Bury','Suspend']){
+ test('a repeated '+action+' tap cannot change the next card',async t=>{
+   const {page,tap,events,question}=await review(t)
+   // One main-thread task per tap. Let the first local commit advance to the
+   // next prompt before sending the second click at the same coordinates.
+   await page.evaluate(async action=>{
+     const control=()=>[...document.querySelectorAll('.review-top button')].find(b=>b.textContent===action)
+     const click=detail=>control().dispatchEvent(new MouseEvent('click',{detail,clientX:350,clientY:75,bubbles:true}))
+     click(1)
+     const start=performance.now()
+     while(!document.querySelector('.question')?.textContent.includes('火')){
+       if(performance.now()-start>1000)throw Error('First tap did not advance')
+       await new Promise(resolve=>setTimeout(resolve,5))
+     }
+     click(2)
+   },action)
+   assert.deepEqual((await events()).map(e=>e.card),['1'])
+   await question('火')
+   await page.waitForTimeout(260)
+   await tap(action)
+   await page.getByText('Caught up for now').waitFor()
+   assert.deepEqual((await events()).map(e=>e.card).sort(),['1','2'])
+ })
+}
+
+test('refresh preserves the reading position in Decks and a short landscape overview',async t=>{
+ const decks=Array.from({length:40},(_,i)=>({id:i?String(i):'d',name:'Deck '+i,options:{}}))
+ const {page,tap,sync}=await review(t,2,{decks})
+ await tap('Back')
+ await tap('Back')
+ const main=page.locator('main')
+ const verify=async()=>{
+   const top=await main.evaluate(m=>m.scrollTop= Math.min(m.scrollHeight-m.clientHeight,600))
+   assert.ok(top>0)
+   await sync()
+   assert.equal(await main.evaluate(m=>m.scrollTop),top)
+ }
+ await verify()
+ await page.setViewportSize({width:700,height:300})
+ await page.locator('.deck').first().click()
+ await verify()
+})
+
+test('undo during inspection restores the local card without a remote-change alert',async t=>{
+ const {page,tap}=await review(t)
+ await tap('Back')
+ await tap('Browse')
+ const first=page.locator('.item').first()
+ await first.click()
+ await tap('Suspend')
+ await first.locator('small').getByText('Suspended').waitFor()
+ await first.click()
+ await tap('Undo')
+ await page.locator('#undo').waitFor({state:'hidden'})
+ assert.doesNotMatch(await page.locator('body').innerText(),/another device/)
+ await page.getByRole('button',{name:'Suspend',exact:true}).waitFor()
+})
+
+
+test('an in-flight media download leaves sync usable and cannot override a newer collection',async t=>{
+ let release,started,reads=0
+ const pending=new Promise(resolve=>{release=resolve})
+ const reading=new Promise(resolve=>{started=resolve})
+ const media=Buffer.from('slow offline media'),key='data/'+hash(media)
+ const {page,files,tap,sync,events}=await review(t,1,{get:async name=>{
+   if(name===key){reads++;started();await pending}
+ }})
+ const original=files.get('manifest')
+ const root=gzipSync(JSON.stringify({v:1,decks:[{id:'d',name:'Japanese',options:{}}],
+   cards:[{id:'1',word:'月',deckId:'d',position:1,due:0,state:0}],
+   media:{pic:['image/png',[[hash(media),0,media.length]]]},offline:[hash(media)]}))
+ files.set('manifest',Buffer.from(JSON.stringify({root:[hash(root)],cards:1,v:1,fsrs:7,media:1})))
+ files.set('data/'+hash(root),root)
+ try{
+    await tap('Sync')
+    await reading
+    assert.equal(await page.locator('#sync').isEnabled(),true)
+    const remote={v:1,id:randomUUID(),type:'rate',card:'1',parent:null,rating:4,time:noon-60000,interval:3,due:noon+3*day}
+    files.set('events/'+remote.id,Buffer.from(JSON.stringify(remote)))
+    await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))
+    await page.getByText('That card changed on another device.').waitFor()
+    assert.deepEqual(await events(),[remote])
+    assert.equal(reads,1)
+    await tap('Back')
+    files.set('manifest',original)
+    await sync()
+    await page.getByText('Ready offline',{exact:true}).waitFor()
+ }finally{release()}
+ // The old request returns missing data. Only the current pack may set status.
+ await page.waitForTimeout(150)
+ assert.equal(await page.locator('#offline').innerText(),'Ready offline')
 })

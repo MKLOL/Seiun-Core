@@ -235,11 +235,12 @@ export async function connect(transport=request){
  }
  // Read keys only. Repeated syncs must not deserialize the entire media cache.
  async function offlineFiles(){
+   const current=version
    const hashes=new Set(doc?.offline||[])
    for(const [hash] of doc?.media?.['_NotoSerifJP.otf']?.[1]||[])hashes.add(hash)
    const total=hashes.size
    if(total)for(const key of await db.getAllKeys('data'))hashes.delete(key)
-   return {total,missing:[...hashes]}
+   return {version:current,total,missing:[...hashes]}
  }
  // Optional, read-only server order. Never stall grading on malformed ranking data.
  let loadingOrder
@@ -274,6 +275,7 @@ export async function connect(transport=request){
  const pendingCount=()=>db.count('outbox')
  async function snapshot(){
     await readCollection()
+    const collection=doc||blank()
     const tx=db.transaction(['meta','notes','events','outbox'])
     const meta=tx.objectStore('meta')
     const [newOrder,duplicates,lastSync,notes,events,pending,offline]=await Promise.all([
@@ -282,7 +284,7 @@ export async function connect(transport=request){
        tx.objectStore('outbox').count(),offlineFiles()
     ])
     return {offline,duplicates:duplicates===true,lastSync:lastSync??0,
-       doc:newOrder?{...(doc||blank()),newOrder}:(doc||blank()),notes,events,pending}
+       doc:newOrder?{...collection,newOrder}:collection,notes,events,pending}
  }
  return {record,flush,snapshot,pendingCount,media,setDuplicates,close:()=>db.close(),async sync(){
     const before=responses
@@ -290,8 +292,15 @@ export async function connect(transport=request){
        // Upload first to avoid re-downloading our own grades. A write failure
        // must not prevent us from receiving changes from another device.
        const [upload]=await Promise.allSettled([flush()])
-       await syncRoot()
+       const [root]=await Promise.allSettled([syncRoot()])
+       if(root.status==='rejected'){
+          // Pull against the last verified deck if only the collection is
+          // unavailable. Probe once before fanning out during an outage.
+          if(!doc)throw root.reason
+          if(responses===before)await checkConnection()
+       }
        await finishAll([pull('notes'),pull('events'),syncDuplicates(),syncOrder()])
+       if(root.status==='rejected')throw root.reason
        if(upload.status==='rejected')throw upload.reason
        // Another grade may have been recorded while the downloads ran.
        const tx=db.transaction(['meta','outbox'],'readwrite')
@@ -302,15 +311,16 @@ export async function connect(transport=request){
        if(responses===before)throw error
        throw Object.assign(Error(error?.message||'Sync incomplete',{cause:error}),{partial:true})
     }
- },async offline(onProgress){
-    const {total,missing}=await offlineFiles()
-    let n=total-missing.length,failed
+ },async offline(onProgress,isCurrent=()=>true){
+    const {total,missing,version:target}=await offlineFiles()
+    const active=()=>version===target&&isCurrent()
+    if(!active())return
+    let n=total-missing.length
     onProgress(n,total)
     await each(missing,async hash=>{
-      if(failed)return
-      try{await chunk(hash);onProgress(++n,total)}
-      catch(error){failed=error}
-    },3)
-    if(failed)throw failed
+      if(!active())return
+      await chunk(hash)
+      if(active())onProgress(++n,total)
+    },3,()=>active()&&checkConnection())
  }}
 }
