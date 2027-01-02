@@ -330,7 +330,8 @@ if(globalThis.SeiunCards){
     more.blur()
     // Let the WebView paint the unobscured card before the native screenshot.
     requestAnimationFrame(()=>requestAnimationFrame(()=>{
-       request('report').catch(()=>announce('Couldn’t open the bug reporter. Try again.'))
+       const failed=()=>announce('Couldn’t open the bug reporter. Try again.')
+       request('report').then(opened=>{if(!opened)failed()},failed)
     }))
  })
  report.id='report'

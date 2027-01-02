@@ -131,6 +131,21 @@ if(path){
  await page.keyboard.press('Escape')
  await page.waitForFunction(()=>!document.querySelector('dialog').open)
  assert.deepEqual(await page.evaluate(()=>window.reports),[])
+ for(const [width,height] of [[320,640],[920,375],[1024,1366]]){
+    await page.setViewportSize({width,height})
+    assert.ok(await page.evaluate(()=>{
+       const rect=q=>document.querySelector(q).getBoundingClientRect()
+       return rect('main').height>innerHeight*.4&&rect('.answer').top<rect('#buttons').top
+         &&rect('#buttons').bottom<=innerHeight+1&&rect('#buttons').bottom>=innerHeight-1
+         &&rect('#more').width>=44&&rect('#more').right<=innerWidth
+    }))
+    await tap('More options')
+    assert.ok(await page.locator('#report').evaluate(b=>{
+       const {left,right,top,bottom}=b.getBoundingClientRect()
+       return left>=0&&right<=innerWidth&&top>0&&bottom<=innerHeight&&document.elementFromPoint((left+right)/2,(top+bottom)/2)===b
+    }))
+    await page.keyboard.press('Escape')
+ }
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false)
  for(let i=1;i<=2;i++){
     await tap('More options')
